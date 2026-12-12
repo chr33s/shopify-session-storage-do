@@ -4,7 +4,7 @@
 //
 //   npm run rehearsal -- <phase>   # builds dist/ first; loads .env from the repo root
 //
-// Imports dist/, not src/: src/ imports `.js` paths that only exist after a build. Needs Node ≥ 22.18.
+// Imports dist/, not src/: src/ imports `.js` paths that only exist after a build. Needs Node ≥ 24.
 //
 // Phases, in order (see scripts/rehearsal/README.md):
 //   baseline  --dev-store   install (OAuth), migrate, refresh-chain facts. Secret A only.

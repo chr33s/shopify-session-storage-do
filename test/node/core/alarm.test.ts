@@ -546,4 +546,78 @@ describe('alarm: catch-all', () => {
       expect(h.marker()).toBeDefined()
     }),
   )
+
+  it.effect('a chain record that replaces an expired app_token cache mid-wipe keeps its alarm and marker', () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness()
+      const run = Effect.runPromiseWith(yield* Effect.context<never>())
+      // A leftover app_token record in non-primary mode, quarantined for over 90 days.
+      yield* h.seed({
+        source: 'app_token',
+        refresh: undefined,
+        refreshExpires: undefined,
+        expires: h.clock.now() - 91 * DAY,
+      })
+      const realDelete = h.registry.delete.bind(h.registry)
+      let raced = false
+      h.registry.delete = async (key: string) => {
+        await realDelete(key)
+        if (raced) {
+          return
+        }
+        raced = true
+        await run(
+          h.core.putSession({
+            shop: SHOP,
+            session: {
+              shop: SHOP,
+              accessToken: 'shpat_chain_new',
+              refreshToken: 'shprt_chain_new',
+              expires: h.clock.now() + HOUR,
+              refreshTokenExpires: h.clock.now() + 90 * DAY,
+            },
+          }),
+        )
+      }
+      yield* h.core.alarm
+      expect(h.store.record?.source).toBe('exchange')
+      expect(h.store.deleteAlls).toBe(0)
+      expect(h.alarm.at).not.toBeNull()
+      expect(h.marker()).toBeDefined()
+    }),
+  )
+
+  it.effect('cache branch does not clear the alarm of a racing chain replacement during KV I/O', () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness()
+      const run = Effect.runPromiseWith(yield* Effect.context<never>())
+      // Seed a leftover app_token record in non-primary mode.
+      yield* h.seed({ source: 'app_token', refresh: undefined, refreshExpires: undefined })
+      const put = h.registry.put.bind(h.registry)
+      let raced = false
+      h.registry.put = async (key, value) => {
+        await put(key, value)
+        if (!raced) {
+          raced = true
+          await run(
+            h.core.putSession({
+              shop: SHOP,
+              session: {
+                shop: SHOP,
+                isOnline: false,
+                accessToken: 'shpat_chain_new',
+                refreshToken: 'shprt_chain_new',
+                expires: h.clock.now() + HOUR,
+                refreshTokenExpires: h.clock.now() + 90 * DAY,
+                scope: 'read_products',
+              },
+            }),
+          )
+        }
+      }
+      yield* h.core.alarm
+      expect(h.store.record?.source).toBe('exchange')
+      expect(h.alarm.at).not.toBeNull()
+    }),
+  )
 })

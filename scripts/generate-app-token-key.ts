@@ -4,7 +4,7 @@
 //
 //   npm run app-token-key -- --kid prod-2027-01 [--alg ES256|RS256] [--bits 2048] [--out .]
 //
-// Needs Node ≥ 22.18 (built-in type stripping).
+// Needs Node ≥ 24 (built-in type stripping).
 
 import { createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } from 'node:crypto'
 import { existsSync, writeFileSync } from 'node:fs'

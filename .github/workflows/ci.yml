@@ -33,7 +33,7 @@ jobs:
       - run: npm run lint -- --deny-warnings
       # Every project: `node`, and the Durable Object in real workerd at the oldest supported compatibility date
       # (`workers`) and a current one (`workers-current`).
-      - run: npx vitest run
+      - run: npm run test:all
       - run: npm run build
       # Plain Node rejects `cloudflare:` imports, so loading the built main entry proves it never reaches them (the
       # oxlint layering rule enforces the same per file).

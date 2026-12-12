@@ -215,10 +215,10 @@ const reportUnauthorized = Effect.fnUntraced(function* (c: Context, session: Ses
   yield* callIn(c, shop, (stub) => stub.reportUnauthorized({ shop, tokenFp: issued.tokenFp }))
 })
 
-type InvalidateAndRefreshAnswer =
+export type InvalidateAndRefreshAnswer =
   | { status: 'refreshed'; session: Session }
   | { status: 'ignored_stale' }
-  | { status: 'failed'; kind: string; code: string }
+  | Extract<InvalidateAndRefreshResult, { status: 'failed' }>
 
 const invalidateAndRefresh = Effect.fnUntraced(function* (c: Context, shop: string, failedAccessToken?: string) {
   const canonical = yield* requireShop(c, shop, 'invalidateAndRefresh')
@@ -238,6 +238,7 @@ const deleteShop = Effect.fnUntraced(function* (c: Context, shop: string, option
   let uninstalledAt: number | undefined
   if (options.uninstalledAt !== undefined) {
     uninstalledAt = toMs(options.uninstalledAt)
+    // Finite epoch ms is accepted too, as it always was (JS callers pass `Date.parse(...)`).
     if (uninstalledAt === undefined) {
       return yield* invalid(new TypeError(`${NAME}: deleteShop uninstalledAt must be a valid Date`))
     }
@@ -295,7 +296,7 @@ export class DurableObjectSessionStorage {
     }
     return runFleet(
       Effect.forEach(shops, (shop) => destroyShop(this.context, shop), {
-        concurrency: 'unbounded',
+        concurrency: 8,
         discard: true,
       }).pipe(Effect.as(true)),
     )

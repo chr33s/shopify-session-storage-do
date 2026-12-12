@@ -33,7 +33,6 @@ type Secrets = {
 
 const ROOT = resolve(import.meta.dirname, '../..')
 const STATE = join(ROOT, '.rehearsal', 'staging.json')
-const WORKER_DIR = import.meta.dirname
 if (existsSync(join(ROOT, '.env'))) {
   loadEnvFile(join(ROOT, '.env'))
 }
@@ -87,15 +86,17 @@ switch (command) {
     break
   case 'keyring-add': {
     const staging = load()
-    save({ ...staging, encryptionKeys: `${randomBytes(32).toString('base64')},${staging.encryptionKeys}` })
-    deploy()
+    const next = { ...staging, encryptionKeys: `${randomBytes(32).toString('base64')},${staging.encryptionKeys}` }
+    deploy(next)
+    save(next)
     break
   }
   case 'keyring-drop': {
     const staging = load()
-    const [current] = staging.encryptionKeys.split(',')
-    save({ ...staging, encryptionKeys: current ?? die('empty staging keyring') })
-    deploy()
+    const current = staging.encryptionKeys.split(',')[0]?.trim()
+    const next = { ...staging, encryptionKeys: current || die('empty staging keyring') }
+    deploy(next)
+    save(next)
     break
   }
   case 'unlock':
@@ -114,21 +115,24 @@ function init(): void {
 }
 
 /** Builds and deploys the Worker, its secrets piped to `cf deploy` on stdin: one deploy, no file on disk. */
-function deploy(): void {
-  const staging = load()
+function deploy(staging: Staging = load()): void {
   const values: Secrets = {
     SHOPIFY_API_KEY: env('SHOPIFY_API_KEY'),
     SHOPIFY_API_SECRET: env('SHOPIFY_API_SECRET'),
     SHOPIFY_SESSION_ENCRYPTION_KEYS: staging.encryptionKeys,
     OPERATOR_TOKEN: staging.operatorToken,
   }
-  const result = spawnSync('npx', ['cf', 'deploy', '--secrets-file', '/dev/stdin'], {
-    cwd: WORKER_DIR,
-    input: JSON.stringify(values),
-    stdio: ['pipe', 'inherit', 'inherit'],
-  })
+  const result = spawnSync(
+    'npm',
+    ['exec', '--no', '-w', 'scripts/staging', '--', 'cf', 'deploy', '--secrets-file', '/dev/stdin'],
+    {
+      cwd: ROOT,
+      input: JSON.stringify(values),
+      stdio: ['pipe', 'inherit', 'inherit'],
+    },
+  )
   if (result.status !== 0) {
-    die('cf deploy failed')
+    die(result.error ? `cf deploy failed: ${result.error.message}` : 'cf deploy failed')
   }
   console.log(`deployed with: ${Object.keys(values).join(', ')}`)
 }

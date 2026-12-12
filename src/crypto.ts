@@ -4,7 +4,7 @@
 
 import { Data, Deferred, Effect, Exit, Predicate, Schema } from 'effect'
 import { Aead, Mac, SecureRandom } from 'effect/crypto'
-import { Hex } from 'effect/encoding'
+import { Base64, Hex } from 'effect/encoding'
 
 import { Bytes } from './schema.js'
 import { CryptoLive } from './services/crypto.js'
@@ -179,7 +179,7 @@ export const keyringFor = (input: unknown): Effect.Effect<Keyring['Service'], Ke
       }
     }
     cache.set(input, pending)
-    return makeKeyring(input).pipe(
+    return Effect.uninterruptible(makeKeyring(input)).pipe(
       Effect.onExit((exit) =>
         Effect.sync(() => {
           if (Exit.isFailure(exit) && cache.get(input) === pending) {
@@ -203,7 +203,7 @@ function decodeStrict(entry: string): Uint8Array<ArrayBuffer> | undefined {
     return undefined
   }
   const bytes = base64Bytes(entry)
-  return bytes && btoa(String.fromCharCode(...bytes)) === entry ? bytes : undefined
+  return bytes && Base64.encode(bytes) === entry ? bytes : undefined
 }
 
 /** Forgiving standard base64 (as `atob`); `undefined` when `atob` refuses it. */

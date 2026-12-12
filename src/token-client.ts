@@ -121,6 +121,9 @@ export const tokenEndpoint = Effect.fnUntraced(function* (
   })
 })
 
+/** JS callers can pass anything: the signer must have a `sign` function. (Already typed as one, so no narrowing.) */
+const hasSign = <S>(signer: S): boolean => Predicate.hasProperty(signer, 'sign') && Predicate.isFunction(signer.sign)
+
 /**
  * The application-only token grant (DESIGN.md §6.10): client credentials with a signed client assertion and no
  * client secret, form-encoded. Every call signs a new assertion. As the AppTokens service.
@@ -132,7 +135,7 @@ export const appTokenEndpoint = Effect.fnUntraced(function* (
   if (!isPresent(apiKey)) {
     return yield* Effect.die(new Error('createAppTokenClient: apiKey must be a non-empty string'))
   }
-  if (!Predicate.hasProperty(signer, 'sign')) {
+  if (!hasSign(signer)) {
     return yield* Effect.die(new Error('createAppTokenClient: signer is required'))
   }
   const send = yield* makeSender('createAppTokenClient', options)
@@ -182,7 +185,7 @@ export function createTokenClient(options: TokenClientOptions): TokenClient {
 /** appTokenEndpoint for a Promise caller (the operator scripts), with a Promise signer. */
 export function createAppTokenClient(options: AppTokenClientOptions): AppTokenClient {
   const { signer } = options
-  if (!Predicate.hasProperty(signer, 'sign')) {
+  if (!hasSign(signer)) {
     throw new Error('createAppTokenClient: signer is required')
   }
   const { build, run } = runner(options)
@@ -336,8 +339,8 @@ function classify(
   ) {
     return failure('terminal', sentAt, error, { status, requestId })
   }
-  if (status === 429) {
-    return failure('transient', sentAt, 'http_429', transient)
+  if (status === 408 || status === 429) {
+    return failure('transient', sentAt, `http_${status}`, transient)
   }
   if (status >= 500 && status < 600) {
     return failure('transient', sentAt, `http_${status}`, { ...transient, ambiguous: true })
@@ -347,9 +350,6 @@ function classify(
   }
   // Undocumented codes: bad assertion, revoked key and uninstalled shop look alike, so other 4xx are terminal for a
   // mint (which never touches the chain).
-  if (grant === 'mint' && status === 408) {
-    return failure('transient', sentAt, 'http_408', transient)
-  }
   if (grant === 'mint' && status >= 400 && status < 500) {
     return failure('terminal', sentAt, code, { status, requestId })
   }

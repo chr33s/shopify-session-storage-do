@@ -5,7 +5,6 @@
   "type": "module",
   "license": "MIT",
   "author": "Chris",
-  "private": true,
   "repository": {
     "type": "git",
     "url": "git+https://github.com/chr33s/shopify-session-storage-do.git"
@@ -44,8 +43,8 @@
   },
   "packageManager": "npm@11.19.1",
   "scripts": {
-    "build": "effect-tsgo tsc -p tsconfig.build.json",
-    "typecheck": "effect-tsgo oxlint --type-check --type-aware --quiet",
+    "build": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true })\" && effect-tsgo tsc -p tsconfig.build.json",
+    "typecheck": "effect-tsgo tsc --noEmit && effect-tsgo tsc --noEmit -p test/workers && effect-tsgo tsc --noEmit -p scripts && effect-tsgo tsc --noEmit -p scripts/staging",
     "test": "vitest run --project node",
     "test:workers": "vitest run --project workers --project workers-current",
     "test:all": "vitest run",
@@ -83,12 +82,10 @@
     "effect": "4.2.1"
   },
   "overrides": {
-    "undici@>=7.0.0 <7.30.1": "^7.30.1",
     "zod@>=4.0.0 <4.6.6": "^4.6.6"
   },
   "allowScripts": {
     "esbuild@0.28.2": true,
-    "workerd@1.20261208.1": true,
-    "workerd@1.20261019.1": true
+    "workerd@1.20261208.1": true
   }
 }

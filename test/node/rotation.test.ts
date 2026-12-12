@@ -736,4 +736,43 @@ describe('rotation: review regressions', () => {
       expect(result.kind === 'api-secret' && result.stragglers.notRolled).toBe(1100)
     }),
   )
+
+  it.effect('fails fatally on an invalid canaryShop before acquiring the lock', () =>
+    Effect.gen(function* () {
+      const ctx = setup({ [CANARY]: ok() })
+      const error = yield* rejection(() => ctx.run({ kind: 'keyring', canaryShop: 'not-a-shop' }))
+      expect(Option.getOrUndefined(error)).toBeInstanceOf(Fatal)
+      expect(yield* Effect.promise(() => ctx.kv.get(rotationKeys('keyring').lock, 'json'))).toBeNull()
+    }),
+  )
+
+  it.effect('paginates past empty KV pages when checking for unimported legacy sessions', () =>
+    Effect.gen(function* () {
+      const ctx = setup({ [CANARY]: ok() })
+      const legacyKv = new FakeKV()
+      legacyKv.setJson('offline_legacy.myshopify.com', { shop: 'legacy.myshopify.com' })
+      const list = legacyKv.list.bind(legacyKv)
+      let emptyPages = 1
+      legacyKv.list = async (opts) =>
+        emptyPages-- > 0 ? { keys: [], list_complete: false, cursor: 'c1' } : list({ ...opts, cursor: undefined })
+      ctx.deps.legacyKv = legacyKv
+      ctx.step
+        .on('api-secret-deployed', () => void (ctx.fleet.live.credFp = 'fp-new'))
+        .send('api-secret-deployed', 'approve-after-10', 'approve-after-200', 'ack-stragglers', 'api-secret-revoked')
+      const result = yield* Effect.promise(() => ctx.run({ kind: 'api-secret', canaryShop: CANARY }))
+      expect(result.kind === 'api-secret' && result.stragglers.unimportedLegacy).toBe(true)
+    }),
+  )
+
+  it.effect('fails census when KV returns an incomplete listing without a cursor', () =>
+    Effect.gen(function* () {
+      const { kv, run } = keyringRun({ 'live.myshopify.com': ok() })
+      const list = kv.list.bind(kv)
+      kv.list = async (opts) =>
+        opts?.prefix === PREFIX ? { keys: [], list_complete: false, cursor: undefined } : list(opts)
+      const error = yield* rejection(() => run({ kind: 'keyring', canaryShop: CANARY }))
+      expect(Option.isSome(error)).toBe(true)
+      expect(String(Option.getOrUndefined(error))).toMatch(/no cursor/)
+    }),
+  )
 })

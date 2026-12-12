@@ -298,17 +298,26 @@ const mintPrimary = Effect.fnUntraced(function* (appTokens: AppTokens['Service']
   for (let attempt = 0; attempt <= delays.length; attempt++) {
     if (attempt > 0) {
       yield* Effect.sleep(delays[attempt - 1] ?? 0)
+      // A destroy or an exchange during the wait: stop retrying. The last failure still sets the backoff below.
+      if (state.version !== version) {
+        break
+      }
     }
     result = yield* appTokens.mint(config.shop)
-    if (!retriesMint(result)) {
+    if (!retriesMint(result) || state.version !== version) {
       break
     }
   }
   if (!result) {
     return { status: 'failed' } satisfies MintResult
   }
+  // A failure goes to mintFailed even if the version moved: its backoff and Retry-After hold are about Shopify, not
+  // the record, and it discards a rejection for a record that changed itself.
   if (result.outcome !== 'success') {
     return yield* mintFailed(appTokens.kid, version, result, true)
+  }
+  if (state.version !== version) {
+    return { status: 'discarded' } satisfies MintResult
   }
 
   yield* reportMissingExpiresIn(result)

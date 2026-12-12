@@ -2,15 +2,16 @@
 // against a pre-deploy snapshot and waits for approval before every irreversible step. No step output or event
 // carries a secret. Platform-free: `./workflow` supplies the step and the fatal error type.
 
-import { Effect, Schema } from 'effect'
+import { Effect, Logger, Schema } from 'effect'
 
 import { shopCalls } from './adapter.js'
 import type { KvError } from './errors.js'
-import { kvDelete, kvGetJson, kvList, kvPut, originalError } from './fleet/effect.js'
+import { FLEET_LOGGERS, kvDelete, kvGetJson, kvList, kvPut, originalError } from './fleet/effect.js'
 import type { RpcError } from './fleet/effect.js'
 import { rolloverShopsEffect } from './rollover.js'
 import type { RolloverPass, RolloverShopsResult } from './rollover.js'
-import { DEFAULT_REGISTRY_PREFIX } from './types.js'
+import { canonicalShop } from './shop.js'
+import { DEFAULT_REGISTRY_PREFIX, LEGACY_OFFLINE_PREFIX } from './types.js'
 import type { KVNamespaceLike, RolloverResult, ShopSessionStatus, ShopSessionsNamespace } from './types.js'
 
 export type RotationKind = 'keyring' | 'api-secret'
@@ -89,7 +90,6 @@ export type RotationDeps = {
   keyringRetention?: string
 }
 
-const LEGACY_PREFIX = 'offline_'
 const RETRY: RotationStepConfig = { retries: { limit: 5, delay: '30 seconds', backoff: 'exponential' } }
 const DEFAULT_STAGES = [10, 200]
 /** Keeps (MAX_STAGES + 1) passes × MAX_RUNS near 3,000 steps, under the Workflows 10,000-step instance limit. */
@@ -98,6 +98,8 @@ const MAX_LISTED = 1000
 /** At ~500 shops per run, a pass covers about 250k shops before giving up. */
 const MAX_RUNS = 500
 const CENSUS_PAGE = 200
+/** KV's largest list page. */
+const KV_LIST_LIMIT = 1000
 const RESEAL_BATCH = 50
 const CONCURRENCY = 8
 /** KV is last-writer-wins and takes ~60 s to propagate: after this, racing rotations read back the one winning write. */
@@ -161,8 +163,12 @@ const rotation = Effect.fnUntraced(function* (params: RotationParams, step: Rota
   if (typeof params.canaryShop !== 'string' || params.canaryShop === '') {
     return yield* fatal('rotation: canaryShop is required')
   }
+  const canaryShop = canonicalShop(params.canaryShop, { allowMyshopifyIo: deps.allowMyshopifyIo === true })
+  if (canaryShop === undefined) {
+    return yield* fatal(`rotation: canaryShop is not a valid shop domain: ${params.canaryShop}`)
+  }
   const stages = params.kind === 'api-secret' ? yield* validStages(params.stages) : []
-  const flow = makeRotation(params, step, deps)
+  const flow = makeRotation({ ...params, canaryShop }, step, deps)
   return params.kind === 'keyring' ? yield* flow.run(flow.keyring) : yield* flow.run(flow.apiSecret(stages))
 })
 
@@ -199,9 +205,11 @@ function makeRotation(params: RotationParams, step: RotationStep, deps: Rotation
     Effect.tryPromise({
       try: () =>
         step.do(name, config, () =>
-          Effect.runPromise(program).catch((error: unknown) => {
-            throw settled(error, deps)
-          }),
+          Effect.runPromise(Effect.provideService(program, Logger.CurrentLoggers, FLEET_LOGGERS)).catch(
+            (error: unknown) => {
+              throw settled(error, deps)
+            },
+          ),
         ),
       catch: (cause) => new StepError({ cause }),
     })
@@ -404,8 +412,26 @@ function makeRotation(params: RotationParams, step: RotationStep, deps: Rotation
         RETRY,
         Effect.gen(function* () {
           const unrolled = pass.unrolled.filter((shop) => shop.status !== 'none')
-          const legacy = legacyKv ? yield* kvList(legacyKv, { prefix: LEGACY_PREFIX, limit: 1 }) : undefined
-          return { unrolled, notRolled, unimportedLegacy: (legacy?.keys.length ?? 0) > 0 }
+          let unimportedLegacy = false
+          if (legacyKv) {
+            let cursor: string | undefined
+            for (;;) {
+              // A full page per call: expired or deleted keys can leave many empty pages before the next live key.
+              const page = yield* kvList(legacyKv, { prefix: LEGACY_OFFLINE_PREFIX, limit: KV_LIST_LIMIT, cursor })
+              if (page.keys.length > 0) {
+                unimportedLegacy = true
+                break
+              }
+              if (page.list_complete) {
+                break
+              }
+              if (!page.cursor) {
+                return yield* retry('stragglers: legacy KV list returned no cursor for an incomplete listing')
+              }
+              cursor = page.cursor
+            }
+          }
+          return { unrolled, notRolled, unimportedLegacy }
         }),
       )
       // Revoking kills those shops' access tokens; expiring-token shops recover on their next refresh, legacy ones don't.
@@ -492,6 +518,10 @@ function makeRotation(params: RotationParams, step: RotationStep, deps: Rotation
           RETRY,
           Effect.gen(function* () {
             const list = yield* kvList(kv, { prefix, limit: CENSUS_PAGE, cursor: from })
+            // Before the describes: a retry would only repeat them.
+            if (!list.list_complete && !list.cursor) {
+              return yield* retry(`${label}: KV list returned no cursor for an incomplete listing`)
+            }
             const shops = list.keys.map((k) => k.name.slice(prefix.length))
             const statuses = yield* Effect.forEach(
               shops,

@@ -15,15 +15,19 @@ export class Background extends Context.Service<
 >()('@chr33s/shopify-session-storage-do/Background') {
   static layer(waitUntil: (promise: Promise<unknown>) => void): Layer.Layer<Background> {
     const keepAlive = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
-      Effect.suspend(() => {
-        let finished: (() => void) | undefined
-        waitUntil(
-          new Promise<void>((resolve) => {
-            finished = resolve
-          }),
-        )
-        return effect.pipe(Effect.ensuring(Effect.sync(() => finished?.())))
-      })
+      Effect.acquireUseRelease(
+        Effect.sync(() => {
+          let finished: (() => void) | undefined
+          waitUntil(
+            new Promise<void>((resolve) => {
+              finished = resolve
+            }),
+          )
+          return () => finished?.()
+        }),
+        () => effect,
+        (done) => Effect.sync(done),
+      )
     return Layer.effect(
       Background,
       Effect.gen(function* () {

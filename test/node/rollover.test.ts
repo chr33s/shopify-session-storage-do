@@ -474,4 +474,39 @@ describe('rolloverShops', () => {
       expect(json(STATE)).toMatchObject({ attempted: 2, completedAt: T0 })
     }),
   )
+
+  it.effect('latches halted in KV even if options.report throws', () =>
+    Effect.gen(function* () {
+      const { kv, request, json } = fakeKv(shops(10))
+      request({ obtainedBefore: CUT })
+      const { namespace } = fakeNamespace(() => ({
+        status: 'failed' as const,
+        kind: 'configuration' as const,
+        code: 'invalid_client',
+        retryAt: T0 + 60_000,
+      }))
+      const result = yield* Effect.promise(() =>
+        rolloverShops({
+          kv,
+          namespace,
+          now: () => T0,
+          report: () => {
+            throw new Error('reporter boom')
+          },
+        }),
+      )
+      expect(result.status).toBe('halted')
+      expect(json(REQUEST)).toMatchObject({ halted: expect.any(String) })
+    }),
+  )
+
+  it.effect('returns paused when stopAfter coincides with maxShops', () =>
+    Effect.gen(function* () {
+      const { kv, request } = fakeKv(shops(5))
+      request({ obtainedBefore: CUT, stopAfter: 2 })
+      const { namespace } = fakeNamespace()
+      const result = yield* run(kv, namespace, { maxShops: 2 })
+      expect(result).toMatchObject({ status: 'paused', attempted: 2 })
+    }),
+  )
 })

@@ -5,7 +5,7 @@ import { defineConfig } from 'oxlint'
 
 // Shells are the only modules allowed to reach `cloudflare:*`. Every other `src` file is reachable from the `.` entry,
 // which apps load outside workerd, so it may import neither `cloudflare:*` nor a shell (type-only imports are erased).
-const SHELLS = ['src/durable-object.ts', 'src/workflow.ts', 'src/platform/**']
+const SHELLS = ['src/durable-object.ts', 'src/workflow.ts']
 
 export default defineConfig({
   // Effect language-service rules (patched tsgolint, run through `effect-tsgo oxlint`), then anti-slop last: a later
@@ -17,7 +17,7 @@ export default defineConfig({
   rules: {
     // No React here: helpers named use* (useFreshFake) are not hooks.
     'react-hooks/rules-of-hooks': 'off',
-    // effect/http and effect/crypto are marked unstable; `effect` is pinned to an exact version instead.
+    // effect/http, effect/crypto and effect/jose are marked unstable; `effect` is pinned to an exact version instead.
     'effecttsgo/unstable-api-usage': 'off',
   },
   overrides: [
@@ -40,7 +40,7 @@ export default defineConfig({
                 message: 'Only the Durable Object / Workflow shells may import cloudflare:*',
               },
               {
-                regex: String.raw`(^|/)(durable-object|workflow|platform)(\.js|/|$)`,
+                regex: String.raw`(^|/)(durable-object|workflow)(\.js|/|$)`,
                 allowTypeImports: true,
                 message: 'The . entry must not reach the shells',
               },

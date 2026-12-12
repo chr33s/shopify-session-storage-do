@@ -146,6 +146,41 @@ describe('RecordStore.critical', () => {
       assert.deepStrictEqual(order, ['first', 'set 1', 'second'])
     }),
   )
+
+  it.effect('does not release the lock while an interrupted critical section is still running', () =>
+    Effect.gen(function* () {
+      const { port } = setup()
+      const order: Array<string> = []
+      let releaseAlarm: (() => void) | undefined
+      const records = makeRecordStore({
+        ...port,
+        setAlarm: (at) => {
+          order.push(`set ${at}`)
+          return new Promise<void>((resolve) => {
+            releaseAlarm = () => {
+              order.push(`done ${at}`)
+              resolve()
+            }
+          })
+        },
+      })
+      const first = yield* Effect.forkChild(
+        records.critical((tx) => {
+          order.push('first')
+          tx.setAlarm(1)
+        }),
+      )
+      yield* Effect.yieldNow
+      const interrupting = yield* Effect.forkChild(Fiber.interrupt(first))
+      const second = yield* Effect.forkChild(records.critical(() => order.push('second')))
+      yield* Effect.yieldNow
+      assert.deepStrictEqual(order, ['first', 'set 1'])
+      yield* Effect.sync(() => releaseAlarm?.())
+      yield* Fiber.join(interrupting)
+      yield* Fiber.join(second)
+      assert.deepStrictEqual(order, ['first', 'set 1', 'done 1', 'second'])
+    }),
+  )
 })
 
 describe('RecordStore schema checks', () => {

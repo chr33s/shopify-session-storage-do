@@ -800,6 +800,17 @@ describe('deleteShop', () => {
     }),
   )
 
+  it.effect('accepts the uninstall time as epoch ms from a JS caller', () =>
+    Effect.gen(function* () {
+      const { storage, calls } = storageFor({ destroy: () => ({ status: 'deleted' }) })
+      // A JavaScript caller's ms epoch where a Date belongs, e.g. `Date.parse(triggeredAt)`.
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion, quality/no-chained-type-assertions
+      const uninstalledAt = EXPIRES as unknown as Date
+      expect(yield* Effect.promise(() => storage.deleteShop(SHOP, { uninstalledAt }))).toEqual({ status: 'deleted' })
+      expect(calls[0]!.input).toEqual({ shop: SHOP, uninstalledAt: EXPIRES })
+    }),
+  )
+
   it.effect('destroys unconditionally without an uninstall time', () =>
     Effect.gen(function* () {
       const { storage, calls } = storageFor({ destroy: () => ({ status: 'deleted' }) })

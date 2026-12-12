@@ -1,7 +1,7 @@
 import { Clock, Effect, Predicate } from 'effect'
 
 import { callShopEffect } from './adapter.js'
-import { kvDelete, kvGetJson, kvList, kvPut, positiveInteger, runFleet } from './fleet/effect.js'
+import { kvDelete, kvGetJson, kvList, positiveInteger, progressSaver, reportOrLog, runFleet } from './fleet/effect.js'
 import { offlineId, shopFromOfflineId } from './shop.js'
 import { DEFAULT_LOCATION_HINT, LEGACY_OFFLINE_PREFIX } from './types.js'
 import type { KVNamespaceLike, ShopSessionsNamespace } from './types.js'
@@ -39,6 +39,8 @@ export const DEFAULT_BACKFILL_CURSOR_KEY = 'shop-sessions:backfill-cursor'
 const KV_LIST_LIMIT = 1000
 const REPORT_MIN_ATTEMPTS = 10
 const REPORT_RATIO = 0.8
+/** Minimum gap between mid-run cursor writes (KV allows ~1/s per key). */
+const CURSOR_WRITE_INTERVAL = 2000
 
 /** Persisted between runs while a pass is unfinished. */
 type PassState = { cursor?: string; startedFresh: boolean; sawKeys: boolean }
@@ -97,6 +99,14 @@ const migrate = Effect.fnUntraced(function* (options: MigrateLegacySessionsOptio
   let attempted = 0
   let pages = 0
   let done = false
+  let completed = false
+  let dirty = false
+  const save = progressSaver(kv, cursorKey, CURSOR_WRITE_INTERVAL)
+  const saveCursor = Effect.fnUntraced(function* (final: boolean) {
+    if (yield* save(JSON.stringify(state), final)) {
+      dirty = false
+    }
+  })
   while (attempted < maxShops) {
     if (pages > 0 && (yield* Clock.currentTimeMillis) - start >= budgetMs) {
       break
@@ -117,6 +127,7 @@ const migrate = Effect.fnUntraced(function* (options: MigrateLegacySessionsOptio
     if (page.list_complete) {
       // Shops still on a legacy token stay listed, so with migration off this waits for migration.
       done = state.startedFresh && !state.sawKeys
+      completed = true
       yield* kvDelete(kv, cursorKey)
       break
     }
@@ -124,7 +135,11 @@ const migrate = Effect.fnUntraced(function* (options: MigrateLegacySessionsOptio
       return yield* Effect.die(new Error('migrateLegacySessions: KV list returned no cursor for an incomplete listing'))
     }
     state.cursor = page.cursor
-    yield* kvPut(kv, cursorKey, JSON.stringify(state))
+    dirty = true
+    yield* saveCursor(false)
+  }
+  if (!completed && dirty) {
+    yield* saveCursor(true)
   }
 
   // The statuses that mean a shop's session could not be imported; `none` (nothing usable) is an ordinary answer.
@@ -133,11 +148,7 @@ const migrate = Effect.fnUntraced(function* (options: MigrateLegacySessionsOptio
     const error = new Error(
       `migrateLegacySessions: ${failed} of ${attempted} shops were not imported (invalid or error)`,
     )
-    if (options.report) {
-      options.report(error)
-    } else {
-      yield* Effect.logError(error.message)
-    }
+    yield* reportOrLog(options.report, error)
   }
 
   return { attempted, outcomes, done } satisfies MigrateLegacySessionsResult

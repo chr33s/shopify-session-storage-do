@@ -6,6 +6,7 @@ export type {
   DeleteShopOptions,
   DeleteShopResult,
   DurableObjectSessionStorageOptions,
+  InvalidateAndRefreshAnswer,
   LoadOfflineSessionOptions,
   OfflineSessionResult,
   RolloverOptions,

@@ -813,4 +813,13 @@ describe('no secrets in results', () => {
       }
     }),
   )
+
+  it.effect('classifies HTTP 408 as transient for refresh and migrate', () =>
+    Effect.gen(function* () {
+      for (const grant of ['refresh', 'migrate'] as const) {
+        const { result } = yield* run(grant, json({}, 408))
+        expect(result).toMatchObject({ outcome: 'transient', code: 'http_408', status: 408 })
+      }
+    }),
+  )
 })

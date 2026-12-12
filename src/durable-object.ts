@@ -220,11 +220,13 @@ class Shell<Env> {
     if (!record) {
       return
     }
+    const shop =
+      Predicate.hasProperty(record, 'shop') && Predicate.isString(record.shop) ? record.shop : (this.ctx.id.name ?? '')
     let core: ShopSessionsHandle
     try {
-      core = await this.coreFor({ shop: record.shop })
+      core = await this.coreFor({ shop })
     } catch (error) {
-      await this.alarmCouldNotStart(record.shop, error)
+      await this.alarmCouldNotStart(shop, error)
       return
     }
     await core.alarm()

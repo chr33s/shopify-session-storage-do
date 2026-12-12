@@ -92,7 +92,6 @@
   setup without Sentry, and guidance for apps that aren't migrating from
   `KVSessionStorage`.
 - Test fixtures no longer have the shape of real Shopify tokens.
-- 0.2.1 is the last version on npm. This repository is now shared as is.
 
 ## 0.2.1 (2026-10-26)
 

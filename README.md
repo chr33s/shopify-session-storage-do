@@ -693,8 +693,11 @@ output, including the stragglers.
    tokens signed with either secret (`SHOPIFY_API_SECRET_PREVIOUS`). Shopify
    signs webhooks with the oldest unrevoked secret; the package doesn't
    verify them.
-2. Generate the new secret in the Dev Dashboard, then run **one**
-   `cf workers secrets bulk-edit --worker my-app --secrets '{"SHOPIFY_API_SECRET":{"type":"secret_text","text":"<new>"},"SHOPIFY_API_SECRET_PREVIOUS":{"type":"secret_text","text":"<old>"}}'`.
+2. Generate the new secret in the Dev Dashboard, write a mode-`0600` JSON file
+   `secrets.json` containing
+   `{"secrets":{"SHOPIFY_API_SECRET":{"type":"secret_text","text":"<new>"},"SHOPIFY_API_SECRET_PREVIOUS":{"type":"secret_text","text":"<old>"}}}`,
+   run **one** `cf workers secrets bulk-edit --worker my-app --file secrets.json`,
+   and remove `secrets.json`.
    It writes both in one version and leaves the other secrets alone; two
    `secrets update` commands would deploy twice. Send `api-secret-deployed`. The Workflow checks that the live
    credentials changed and that the canary refreshes with them.

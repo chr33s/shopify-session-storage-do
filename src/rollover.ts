@@ -1,7 +1,16 @@
 import { Clock, Effect, Match, Option, Predicate, Result, Schema } from 'effect'
 
 import { callShopEffect } from './adapter.js'
-import { kvDelete, kvGetJson, kvList, kvPut, positiveInteger, runFleet } from './fleet/effect.js'
+import {
+  kvDelete,
+  kvGetJson,
+  kvList,
+  kvPut,
+  positiveInteger,
+  progressSaver,
+  reportOrLog,
+  runFleet,
+} from './fleet/effect.js'
 import { canonicalShop } from './shop.js'
 import { DEFAULT_LOCATION_HINT, DEFAULT_REGISTRY_PREFIX } from './types.js'
 import type { KVNamespaceLike, RolloverResult, ShopSessionsNamespace } from './types.js'
@@ -82,7 +91,6 @@ const MAX_UNROLLED = 1000
 const FUTURE_SLACK = 60_000
 /** KV accepts about one write per second to a key. */
 const STATE_WRITE_INTERVAL = 2000
-const KV_SAME_KEY_GAP = 1100
 const BREAKER_MIN_ATTEMPTS = 10
 const BREAKER_RATIO = 0.5
 
@@ -113,10 +121,7 @@ export const rolloverShopsEffect = Effect.fnUntraced(function* (options: Rollove
     return yield* Effect.die(new TypeError(`${NAME}: budgetMs must be a non-negative number`))
   }
   const shopOptions = { allowMyshopifyIo: options.allowMyshopifyIo === true }
-  const report = (message: string): Effect.Effect<void> => {
-    const error = new Error(`${NAME}: ${message}`)
-    return options.report ? Effect.sync(() => options.report?.(error)) : Effect.logError(error.message)
-  }
+  const report = (message: string): Effect.Effect<void> => reportOrLog(options.report, new Error(`${NAME}: ${message}`))
 
   const start = yield* Clock.currentTimeMillis
   const outcomes: Record<string, number> = {}
@@ -157,26 +162,9 @@ export const rolloverShopsEffect = Effect.fnUntraced(function* (options: Rollove
     return idle('paused', pass)
   }
 
-  let lastSave = -Infinity
+  const save = progressSaver(kv, stateKey, STATE_WRITE_INTERVAL)
   /** Between pages at most every STATE_WRITE_INTERVAL; `final` must land, so it retries once. */
-  const savePass = (final: boolean) =>
-    Effect.gen(function* () {
-      if (!final && (yield* Clock.currentTimeMillis) - lastSave < STATE_WRITE_INTERVAL) {
-        return
-      }
-      const value = JSON.stringify(pass)
-      const saved = yield* kvPut(kv, stateKey, value).pipe(Effect.result)
-      if (Result.isFailure(saved)) {
-        // A missed save between pages only means redoing a page; KV refuses a second write to a key within a second.
-        if (!final) {
-          return
-        }
-        yield* Effect.sleep(KV_SAME_KEY_GAP)
-        // A second refusal fails the run with the first one.
-        yield* kvPut(kv, stateKey, value).pipe(Effect.mapError(() => saved.failure))
-      }
-      lastSave = yield* Clock.currentTimeMillis
-    })
+  const savePass = (final: boolean) => save(JSON.stringify(pass), final)
 
   let attempted = 0
   let failures = 0
@@ -270,7 +258,7 @@ export const rolloverShopsEffect = Effect.fnUntraced(function* (options: Rollove
       request.stopAfter === undefined ? Infinity : request.stopAfter - pass.attempted,
     )
     if (room <= 0) {
-      if (attempted < maxShops) {
+      if (request.stopAfter !== undefined && pass.attempted >= request.stopAfter) {
         status = 'paused'
       }
       break
@@ -310,6 +298,7 @@ export const rolloverShopsEffect = Effect.fnUntraced(function* (options: Rollove
   if (status === 'done') {
     yield* kvDelete(kv, requestKey)
   } else if (status === 'halted') {
+    // Reported first: the operator hears why even if marking the request halted fails.
     yield* report(`halted the pass for ${new Date(pass.obtainedBefore).toISOString()}: ${haltReason}`)
     // The request is the operator's switch: marking it halted keeps later runs from carrying on.
     const halted = Predicate.isObject(raw) ? { ...raw, halted: haltReason } : { halted: haltReason }

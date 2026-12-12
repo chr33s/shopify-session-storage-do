@@ -46,6 +46,7 @@ export const alarm = Effect.gen(function* () {
         state.alarmErrors = undefined
       }),
     ),
+    // Every cause, interrupts included (a joined flight that was interrupted): the alarm must re-arm itself.
     Effect.catchCause((cause) => alarmFailed(causeOf(Cause.squash(cause)))),
   )
 })
@@ -95,7 +96,19 @@ const alarmFailed = Effect.fnUntraced(function* (error: unknown) {
   yield* reporter.publish(reports)
 })
 
+/** A failed quarantine wipe means a replacement got in: each repeat needs another such race, so a few is plenty. */
+const MAX_ALARM_PASSES = 3
+
 const runAlarm = Effect.gen(function* () {
+  for (let pass = 0; pass < MAX_ALARM_PASSES; pass++) {
+    if (!(yield* alarmPass)) {
+      return
+    }
+  }
+})
+
+/** One pass over the record as it is now; `true` if a replacement won a wipe and the pass must start over with it. */
+const alarmPass = Effect.gen(function* () {
   const config = yield* ShopConfig
   const state = yield* Instance
   const store = yield* RecordStore
@@ -103,7 +116,7 @@ const runAlarm = Effect.gen(function* () {
   const view = yield* load
   const record = view.record
   if (!record) {
-    return
+    return false
   }
   // Application-only primary caches have no refresh chain; the next loadSession remints. What they keep is the
   // quarantine GC: a shop whose mints are refused (or left quarantined by chain mode) for 90 days is wiped.
@@ -111,41 +124,43 @@ const runAlarm = Effect.gen(function* () {
   if (primary || record.source === 'app_token') {
     const since = cacheQuarantineSince(record, primary)
     if (since !== undefined && state.now() >= since + QUARANTINE_GC) {
-      if (yield* wipeQuarantined((current) => cacheQuarantineSince(current, primary) === since)) {
-        return
-      }
+      // Not wiped: the record changed, maybe to one this branch doesn't own (a chain). Start over with it.
+      return !(yield* wipeQuarantined((current) => cacheQuarantineSince(current, primary) === since))
     }
     if (!holdsLegacyCopy(record)) {
       yield* deleteLegacyKeys
     }
     yield* registry.putMarker(record.pairObtainedAt)
-    // The KV awaits let a destroy in: a marker for a record that is gone is taken back.
+    // The KV awaits let a destroy or a replacement in: a marker for a record that is gone is taken back, and a
+    // replacement since `view` was read set its own alarm.
     const gone = yield* store.critical((tx) => {
       const current = tx.get()
       if (!current) {
         return true
       }
-      scheduleCacheAlarm(tx, state, current, primary)
+      if (state.version === view.version) {
+        scheduleCacheAlarm(tx, state, current, primary)
+      }
       return false
     })
     if (gone) {
       yield* registry.deleteMarker
     }
-    return
+    return false
   }
   const action = alarmAction(record, scheduleOptions(config, state, view.unreadable))
   if (action === 'wipe' && record.needsReauth) {
     const since = record.needsReauth.since
-    if (yield* wipeQuarantined((current) => current.needsReauth?.since === since)) {
-      return
-    }
-  } else if (action === 'migrate' || action === 'refresh') {
+    // Not wiped: the record changed, maybe to one this branch doesn't own (an app token cache). Start over with it.
+    return !(yield* wipeQuarantined((current) => current.needsReauth?.since === since))
+  }
+  if (action === 'migrate' || action === 'refresh') {
     yield* runTokenCall(action, 'alarm', false)
   }
 
   const after = yield* load
   if (!after.record) {
-    return
+    return false
   }
   if (!holdsLegacyCopy(after.record)) {
     yield* deleteLegacyKeys
@@ -166,6 +181,7 @@ const runAlarm = Effect.gen(function* () {
   if (gone) {
     yield* registry.deleteMarker
   }
+  return false
 })
 
 /** The 90-day quarantine GC: like destroy, but only if `expired` still holds for the record (the same quarantine). */
@@ -182,7 +198,7 @@ const wipeQuarantined = Effect.fnUntraced(function* (expired: (record: ShopRecor
     }
     tx.deleteAll()
     tx.deleteAlarm()
-    state.version++
+    state.reset()
     return true
   })
   // Again afterwards, for a marker a racing creation wrote in between (see writeMarker).

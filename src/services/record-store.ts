@@ -129,36 +129,38 @@ export function makeRecordStore(storage: StoragePort): RecordStore['Service'] {
   return {
     critical: (section, options) =>
       lock.withPermit(
-        // One native async function: the only awaits are storage ones (see the header).
-        attempt(async () => {
-          const alarmAt = options?.alarm ? await storage.getAlarm() : null
-          const ops: Array<AlarmOp> = []
-          const tx: CriticalTx = {
-            alarmAt,
-            get: getRecord,
-            peek: peekRecord,
-            put: putRecord,
-            readErrors: getErrors,
-            writeErrors: setErrors,
-            setAlarm: (at, opts) => ops.push({ kind: 'set', at, optional: opts?.optional === true }),
-            deleteAlarm: (opts) => ops.push({ kind: 'delete', optional: opts?.optional === true }),
-            deleteAll: () => {
-              storage.kv.delete(RECORD_KEY)
-              storage.kv.delete(ALARM_ERROR_KEY)
-              ops.push({ kind: 'deleteAll' })
-            },
-          }
-          const result = storage.transactionSync(() => section(tx))
-          for (const op of ops) {
-            await runOp(op)
-          }
-          return result
-        }),
+        Effect.uninterruptible(
+          // One native async function: the only awaits are storage ones (see the header).
+          attempt(async () => {
+            const alarmAt = options?.alarm ? await storage.getAlarm() : null
+            const ops: Array<AlarmOp> = []
+            const tx: CriticalTx = {
+              alarmAt,
+              get: getRecord,
+              peek: peekRecord,
+              put: putRecord,
+              readErrors: getErrors,
+              writeErrors: setErrors,
+              setAlarm: (at, opts) => ops.push({ kind: 'set', at, optional: opts?.optional === true }),
+              deleteAlarm: (opts) => ops.push({ kind: 'delete', optional: opts?.optional === true }),
+              deleteAll: () => {
+                storage.kv.delete(RECORD_KEY)
+                storage.kv.delete(ALARM_ERROR_KEY)
+                ops.push({ kind: 'deleteAll' })
+              },
+            }
+            const result = storage.transactionSync(() => section(tx))
+            for (const op of ops) {
+              await runOp(op)
+            }
+            return result
+          }),
+        ),
       ),
     read: attempt(getRecord),
     peek: attempt(peekRecord),
     readErrors: attempt(getErrors),
-    writeErrors: (errors) => attempt(() => setErrors(errors)),
+    writeErrors: (errors) => lock.withPermit(Effect.uninterruptible(attempt(() => setErrors(errors)))),
     alarm: attempt(() => storage.getAlarm()),
   }
 }

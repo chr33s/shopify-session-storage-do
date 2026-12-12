@@ -23,7 +23,7 @@ export const jsonLogger = Logger.make(({ message, fiber }) => {
   const message_ = parts.map(String).join(' ')
   // oxlint-disable-next-line no-console
   console.error(
-    JSON.stringify({ source: LOG_SOURCE, message: message_, ...fiber.getRef(References.CurrentLogAnnotations) }),
+    JSON.stringify({ ...fiber.getRef(References.CurrentLogAnnotations), source: LOG_SOURCE, message: message_ }),
   )
 })
 

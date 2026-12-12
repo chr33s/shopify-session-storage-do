@@ -12,6 +12,7 @@ import type { ImportLegacyResult, ShopRecord } from '../types.js'
 import {
   Instance,
   chainAlarmAt,
+  catchUnlessInterrupted,
   deleteLegacyKeys,
   errorName,
   logErrors,
@@ -43,7 +44,7 @@ export const importLegacy = Effect.gen(function* () {
 /** Imports for a caller that found no record; `false` (reported once) if the import failed. */
 export const importForCaller = importLegacy.pipe(
   Effect.as(true),
-  Effect.catchCause((cause) =>
+  catchUnlessInterrupted((cause) =>
     Effect.gen(function* () {
       const reporter = yield* Reporter
       const code = errorName(causeOf(Cause.squash(cause)))

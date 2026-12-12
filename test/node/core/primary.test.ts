@@ -580,6 +580,32 @@ describe('app-token primary mode: second review regressions', () => {
       }),
   )
 
+  it.effect('a 429 that lands after an exchange still holds Retry-After instead of reminting at once', () =>
+    Effect.gen(function* () {
+      const h = yield* primaryHarness({ callerWaitMs: 5000 })
+      yield* install(h)
+      const pending = h.appTokens!.deferMint()
+      const get = yield* Effect.forkChild(h.get())
+      yield* h.appTokens!.waitForCalls(1)
+      // An exchange lands while the mint is out: the record's version moves.
+      yield* h.core.putSession({
+        shop: SHOP,
+        session: { shop: SHOP, accessToken: 'oauth-1', expires: h.clock.now() + HOUR },
+      })
+      yield* Deferred.succeed(
+        pending,
+        failure(h.clock, 'transient', { code: 'http_429', status: 429, retryAfterMs: 2 * MIN }),
+      )
+      expect(yield* Fiber.join(get)).toMatchObject({ status: 'tokenless', reason: 'token_endpoint' })
+      expect(yield* h.get()).toMatchObject({ status: 'tokenless', reason: 'token_endpoint' })
+      expect(h.appTokens!.calls).toHaveLength(1)
+      h.clock.advance(2 * MIN)
+      h.appTokens!.onMint(minted(h.clock, APP_TOKEN))
+      expect(yield* h.get()).toMatchObject({ status: 'ok', source: 'app_token' })
+      expect(h.appTokens!.calls).toHaveLength(2)
+    }),
+  )
+
   it.effect('answers tokenless(import_failed), not none, when the lazy legacy import throws', () =>
     Effect.gen(function* () {
       const h = yield* primaryHarness({ legacy: true })

@@ -28,7 +28,7 @@ export const classified = (call: Effect.Effect<TokenCallResult>): Effect.Effect<
   Effect.gen(function* () {
     const sentAt = yield* Clock.currentTimeMillis
     return yield* call.pipe(
-      Effect.catchCause(() =>
+      Effect.catchDefect(() =>
         Effect.succeed<TokenCallResult>({ outcome: 'transient', sentAt, ambiguous: true, code: 'exception' }),
       ),
     )

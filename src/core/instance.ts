@@ -74,6 +74,16 @@ export class InstanceState {
     readonly now: () => number,
     readonly flights: Flights,
   ) {}
+
+  /** Clears per-install in-memory state when storage is wiped, and bumps `version` to invalidate in-flight work. */
+  reset(): void {
+    this.version++
+    this.alarmErrors = undefined
+    this.lastExchanged = undefined
+    this.mintBackoffUntil = 0
+    this.mintReported = undefined
+    this.mintFailure = undefined
+  }
 }
 
 export class Instance extends Context.Service<Instance, InstanceState>()(
@@ -268,19 +278,31 @@ export function errorName(error: unknown): string {
   return error instanceof Error ? error.name : typeof error
 }
 
+/**
+ * Recovers from every failure and defect with `f`, but lets an interrupt through unchanged (with its original
+ * interruptors): being interrupted is not an error to recover from or report.
+ */
+export const catchUnlessInterrupted =
+  <E, B, E2, R2>(f: (cause: Cause.Cause<E>) => Effect.Effect<B, E2, R2>) =>
+  <A, R>(self: Effect.Effect<A, E, R>): Effect.Effect<A | B, E2, R | R2> =>
+    Effect.catchCause(self, (cause) =>
+      Cause.hasInterruptsOnly(cause)
+        ? // The same interrupts, now typed as holding no failure.
+          Effect.failCause(Cause.fromReasons(cause.reasons.filter(Cause.isInterruptReason)))
+        : f(cause),
+    )
+
 /** Reports an unexpected failure of best-effort work, which then counts as done. */
 export const logErrors =
   (op: string) =>
   <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A | undefined, never, R | ShopConfig | Reporter> =>
     effect.pipe(
-      Effect.catchCause((cause) =>
+      catchUnlessInterrupted((cause) =>
         Effect.gen(function* () {
           const { shop } = yield* ShopConfig
           const reporter = yield* Reporter
-          if (!Cause.hasInterruptsOnly(cause)) {
-            const code = errorName(causeOf(Cause.squash(cause)))
-            yield* reporter.emit('Unexpected error', { shop, op, kind: 'error', code })
-          }
+          const code = errorName(causeOf(Cause.squash(cause)))
+          yield* reporter.emit('Unexpected error', { shop, op, kind: 'error', code })
           return undefined
         }),
       ),
@@ -316,20 +338,18 @@ export const startFlight = <A, R>(
 > =>
   Effect.gen(function* () {
     const background = yield* Background
-    const current = running(flight)
-    if (current) {
-      return { fiber: current, joined: true }
-    }
     const reported =
       op === undefined ? run : run.pipe(Effect.tapCause((cause) => logErrors(op)(Effect.failCause(cause))))
-    const fiber = yield* FiberHandle.run(flight, background.keepAlive(reported), { onlyIfMissing: true })
-    // The fiber may have yielded since the check, and another one started the flight meanwhile: `onlyIfMissing` then
-    // hands back an interrupted fiber that never ran. Join the one the flight holds instead.
-    const owner = running(flight)
-    if (owner !== undefined && owner !== fiber) {
-      return { fiber: owner, joined: true }
-    }
-    return { fiber, joined: false }
+    const fork = yield* FiberHandle.runtime(flight)<R | Background | ShopConfig | Reporter>()
+    // Checked and started in one synchronous step, so no other fiber can start or finish the flight in between: a
+    // caller either joins the running flight or starts the only one. (A closed handle hands back an interrupted fiber.)
+    return yield* Effect.sync(() => {
+      const current = running(flight)
+      if (current) {
+        return { fiber: current, joined: true }
+      }
+      return { fiber: fork(background.keepAlive(reported)), joined: false }
+    })
   })
 
 /** Joins or starts the flight (see startFlight) and waits for it. `joined` tells a joiner apart from the starter. */
@@ -355,6 +375,6 @@ export const waitBounded = <A, E, R>(
     return yield* effect.pipe(
       Effect.timeoutOption(Math.max(0, until - now)),
       Effect.map(Option.getOrUndefined),
-      Effect.catchCause(() => Effect.undefined),
+      catchUnlessInterrupted(() => Effect.undefined),
     )
   })

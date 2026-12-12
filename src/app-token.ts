@@ -77,17 +77,16 @@ export const assertionSigner = Effect.fnUntraced(function* (clientId: string, ke
     error instanceof AppTokenKeyError
       ? error
       : new AppTokenKeyError(`The app token key is not a valid ${alg} private key (PKCS#8 PEM or private JWK)`)
-  const algorithm = alg === 'ES256' ? Signature.ecdsaP256 : Signature.rsaPkcs1v15Sha256
   const source = yield* Predicate.isString(privateKey)
     ? Effect.map(pemDer(privateKey), (der) => ({ der }))
     : Effect.map(privateJwk(privateKey, alg), (jwk) => ({ jwk }))
   // Decoded first only to read an RSA key's size, so a key Shopify would refuse says why.
-  const decoded = yield* (
-    'der' in source
-      ? KeyFormat.decodePrivate(KeyFormat.pkcs8, algorithm, source.der)
-      : KeyFormat.decodePrivate(KeyFormat.jwk, algorithm, source.jwk)
-  ).pipe(Effect.mapError(invalid))
   if (alg === 'RS256') {
+    const decoded = yield* (
+      'der' in source
+        ? KeyFormat.decodePrivate(KeyFormat.pkcs8, Signature.rsaPkcs1v15Sha256, source.der)
+        : KeyFormat.decodePrivate(KeyFormat.jwk, Signature.rsaPkcs1v15Sha256, source.jwk)
+    ).pipe(Effect.mapError(invalid))
     const bits = Predicate.hasProperty(decoded.algorithm, 'modulusLength') ? decoded.algorithm.modulusLength : undefined
     if (!Predicate.isNumber(bits) || bits < MIN_RSA_BITS || bits > MAX_RSA_BITS) {
       return yield* new AppTokenKeyError(

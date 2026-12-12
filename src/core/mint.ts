@@ -76,15 +76,15 @@ export const mintFailed = Effect.fnUntraced(function* (
   const reporter = yield* Reporter
 
   const failure: MintFailure = { kind: result.outcome, code: result.code }
-  if (primary) {
-    state.mintFailure = failure
-  }
   const rejected = (result.outcome === 'terminal' || result.outcome === 'configuration') && !NOT_SENT.has(result.code)
   // Fallback mode reports a rejection as terminal whatever Shopify called it: either way the chain stays the answer.
   const kind = !primary && rejected ? 'terminal' : result.outcome
   const context = resultContext(shop, 'mint', kind, result.code, result)
 
   if (!rejected) {
+    if (primary) {
+      state.mintFailure = failure
+    }
     state.mintBackoffUntil = state.now() + Math.max(MINT_BACKOFF, result.retryAfterMs ?? 0)
     const key = `${kind}:${result.code}`
     if (state.mintReported !== key) {
@@ -117,6 +117,9 @@ export const mintFailed = Effect.fnUntraced(function* (
   if (!stored) {
     yield* reporter.log('Shopify app token request failed', context)
     return { status: 'discarded' } satisfies MintResult
+  }
+  if (primary) {
+    state.mintFailure = failure
   }
   yield* reporter.emit('Shopify app token request failed', context)
   return { status: 'terminal', failure } satisfies MintResult

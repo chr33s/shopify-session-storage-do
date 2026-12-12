@@ -42,7 +42,7 @@ export const destroy = Effect.fnUntraced(function* (input: DestroyInput) {
     }
     tx.deleteAll()
     tx.deleteAlarm()
-    state.version++
+    state.reset()
     return true
   })
   if (!deleted) {
