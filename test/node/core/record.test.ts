@@ -1,12 +1,6 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it } from '@effect/vitest'
 import {
-  ALARM_BACKOFF,
-  DEFAULT_EXPIRES_IN,
-  DEFAULT_REFRESH_EXPIRES_IN,
-  HARD_FLOOR,
-  KEEPALIVE_AGE,
-  MAX_MIN_VALIDITY,
-  QUARANTINE_GC,
+  strip,
   alarmAction,
   alarmErrorDelay,
   clampMinValidity,
@@ -37,9 +31,39 @@ const NOW = Date.UTC(2026, 9, 1, 12)
 const MIN = 60_000
 const HOUR = 60 * MIN
 const DAY = 24 * HOUR
+// DESIGN §6 and §6.4.
+const HARD_FLOOR = 6 * MIN
+const KEEPALIVE_AGE = 30 * DAY
+const QUARANTINE_GC = 90 * DAY
+const DEFAULT_EXPIRES_IN = 30 * MIN
+const DEFAULT_REFRESH_EXPIRES_IN = 60 * DAY
 
 const sealed = (kid = 'kid-a'): Sealed => ({ kid, iv: new Uint8Array(12), ct: new Uint8Array([1]) })
 const alt = (fp: string, kid = 'kid-a') => ({ refresh: sealed(kid), fp })
+
+const ctx = (extra: Partial<GetContext> = {}): GetContext => ({
+  now: NOW,
+  minValidity: HARD_FLOOR,
+  credFp: 'cred',
+  legacyCutoff: Date.UTC(2027, 0, 1),
+  unreadable: false,
+  hasToken: true,
+  inflight: false,
+  attempted: false,
+  ...extra,
+})
+
+const o = (extra: Partial<ScheduleOptions> = {}): ScheduleOptions => ({
+  now: NOW,
+  credFp: 'cred',
+  migrateLegacy: false,
+  unreadable: false,
+  ...extra,
+})
+
+const incoming = (expires: number, refreshFp = 'new') => ({ refreshFp, expires })
+
+const dated = (fp: string, expires?: number) => strip({ ...alt(fp), expires })
 
 function expiring(extra: Partial<ShopRecord> = {}): ShopRecord {
   return {
@@ -75,10 +99,10 @@ const failures = (extra: Partial<NonNullable<ShopRecord['failures']>> = {}): Non
 describe('clampMinValidity', () => {
   it('defaults to the hard floor and clamps to [6 min, 40 min]', () => {
     expect(clampMinValidity(undefined)).toBe(HARD_FLOOR)
-    expect(clampMinValidity(NaN)).toBe(HARD_FLOOR)
+    expect(clampMinValidity(Number.NaN)).toBe(HARD_FLOOR)
     expect(clampMinValidity(0)).toBe(6 * MIN)
     expect(clampMinValidity(10 * MIN)).toBe(10 * MIN)
-    expect(clampMinValidity(2 * HOUR)).toBe(MAX_MIN_VALIDITY)
+    expect(clampMinValidity(2 * HOUR)).toBe(40 * MIN)
   })
 })
 
@@ -96,7 +120,11 @@ describe('delay', () => {
 
   it('steps the alarm through 1 m, 5 m, 30 m, 2 h, 6 h', () => {
     expect([1, 2, 3, 4, 5, 6, 99].map((n) => delay(n, 'transient', 'alarm'))).toEqual([
-      ...ALARM_BACKOFF,
+      MIN,
+      5 * MIN,
+      30 * MIN,
+      2 * HOUR,
+      6 * HOUR,
       6 * HOUR,
       6 * HOUR,
     ])
@@ -133,18 +161,6 @@ describe('classification', () => {
 })
 
 describe('decideGet', () => {
-  const ctx = (extra: Partial<GetContext> = {}): GetContext => ({
-    now: NOW,
-    minValidity: HARD_FLOOR,
-    credFp: 'cred',
-    legacyCutoff: Date.UTC(2027, 0, 1),
-    unreadable: false,
-    hasToken: true,
-    inflight: false,
-    attempted: false,
-    ...extra,
-  })
-
   it('serves a healthy token without a refresh', () => {
     expect(decideGet(expiring(), ctx())).toEqual({ kind: 'serve', background: false })
   })
@@ -244,22 +260,10 @@ describe('decideGet', () => {
 })
 
 function SECOND(): number {
-  return 1_000
+  return 1000
 }
 
 describe('decideGet: outstanding token calls on a legacy token', () => {
-  const ctx = (extra: Partial<GetContext> = {}): GetContext => ({
-    now: NOW,
-    minValidity: HARD_FLOOR,
-    credFp: 'cred',
-    legacyCutoff: Date.UTC(2027, 0, 1),
-    unreadable: false,
-    hasToken: true,
-    inflight: false,
-    attempted: false,
-    ...extra,
-  })
-
   it('stops serving it while a migration whose outcome is unknown is outstanding', () => {
     expect(decideGet(legacy({ attemptSince: NOW - MIN }), ctx())).toEqual({
       kind: 'tokenless',
@@ -282,14 +286,6 @@ describe('decideGet: outstanding token calls on a legacy token', () => {
 })
 
 describe('schedule', () => {
-  const o = (extra: Partial<ScheduleOptions> = {}): ScheduleOptions => ({
-    now: NOW,
-    credFp: 'cred',
-    migrateLegacy: false,
-    unreadable: false,
-    ...extra,
-  })
-
   it('wipes quarantine after 90 days', () => {
     const record = expiring({ needsReauth: { since: NOW - DAY, reason: 'refresh_rejected', credFp: 'cred' } })
     expect(nextAlarmAt(record, o())).toBe(NOW - DAY + QUARANTINE_GC)
@@ -360,8 +356,6 @@ describe('schedule', () => {
 })
 
 describe('decideExchange', () => {
-  const incoming = (expires: number, refreshFp = 'new') => ({ refreshFp, expires })
-
   it('accepts over nothing, legacy, quarantine, unreadable, migrate and legacy_exchange', () => {
     expect(decideExchange(undefined, incoming(NOW), false)).toBe('accept')
     expect(decideExchange(legacy(), incoming(NOW), false)).toBe('accept')
@@ -420,7 +414,6 @@ describe('mergeAlternates', () => {
   })
 
   it('drops the oldest exchanges by expiry over the cap, keeping the order of the rest', () => {
-    const dated = (fp: string, expires?: number) => ({ ...alt(fp), ...(expires === undefined ? {} : { expires }) })
     const merged = mergeAlternates(
       [dated('new', NOW + 10)],
       [
@@ -457,7 +450,7 @@ describe('outcome records', () => {
         scope: 'b',
         refresh: sealed('k2'),
         refreshFp: 'r2',
-        refreshExpiresIn: 86400,
+        refreshExpiresIn: 86_400,
       },
       NOW,
     )
@@ -606,9 +599,9 @@ describe('outcome records', () => {
     const prev = expiring({ alternates: [alt('a')], failures: failures() })
     const next = terminalRecord(prev, 'refresh', NOW, 'cred')
     expect(next.needsReauth).toEqual({ since: NOW, reason: 'refresh_rejected', credFp: 'cred' })
-    expect(next.token).toBe(prev.token)
-    expect(next.refresh).toBe(prev.refresh)
-    expect(next.alternates).toBe(prev.alternates)
+    expect(next.token).toEqual(prev.token)
+    expect(next.refresh).toEqual(prev.refresh)
+    expect(next.alternates).toEqual(prev.alternates)
     expect(next).not.toHaveProperty('failures')
     const again = terminalRecord(next, 'refresh', NOW + DAY, 'cred-2')
     expect(again.needsReauth).toEqual({ since: NOW, reason: 'refresh_rejected', credFp: 'cred-2' })
@@ -770,11 +763,11 @@ describe('describeRecord', () => {
   })
 
   it('shows an outstanding token call as a boolean, never its time', () => {
-    expect(describeRecord(SHOP, legacy({ attemptSince: 12345 }), null, false)).toMatchObject({
+    expect(describeRecord(SHOP, legacy({ attemptSince: 12_345 }), null, false)).toMatchObject({
       state: 'legacy',
       attemptPending: true,
     })
-    expect(JSON.stringify(describeRecord(SHOP, legacy({ attemptSince: 12345 }), null, false))).not.toContain('12345')
+    expect(JSON.stringify(describeRecord(SHOP, legacy({ attemptSince: 12_345 }), null, false))).not.toContain('12345')
     expect(describeRecord(SHOP, legacy(), null, false)).not.toHaveProperty('attemptPending')
   })
 })

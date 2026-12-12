@@ -1,27 +1,46 @@
 #!/usr/bin/env node
 // Operator client for the staging Worker (scripts/staging/README.md). Secrets come from .env and
-// .rehearsal/staging.json (gitignored, mode 0600) and are piped to wrangler, never written elsewhere or printed.
+// .rehearsal/staging.json (gitignored, mode 0600) and are piped to `cf deploy`, never written elsewhere or printed.
 //
-//   pnpm staging <command> [args]
+//   npm run staging -- <command> [args]
 
 import { spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { loadEnvFile } from 'node:process'
-import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 
-type Staging = { url?: string; operatorToken: string; encryptionKeys: string }
+import { Schema } from 'effect'
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
+/** What `init` and `url` keep in .rehearsal/staging.json. */
+const Staging = Schema.Struct({
+  url: Schema.optionalKey(Schema.String),
+  operatorToken: Schema.String,
+  encryptionKeys: Schema.String,
+})
+type Staging = typeof Staging.Type
+const decodeStaging = Schema.decodeUnknownSync(Schema.fromJsonString(Staging))
+const decodeJson = Schema.decodeUnknownSync(Schema.Json)
+
+/** The secrets `deploy` uploads with the Worker (each declared in cloudflare.config.ts). */
+type Secrets = {
+  SHOPIFY_API_KEY: string
+  SHOPIFY_API_SECRET: string
+  SHOPIFY_SESSION_ENCRYPTION_KEYS: string
+  OPERATOR_TOKEN: string
+}
+
+const ROOT = resolve(import.meta.dirname, '../..')
 const STATE = join(ROOT, '.rehearsal', 'staging.json')
-const CONFIG = 'scripts/staging/wrangler.jsonc'
-if (existsSync(join(ROOT, '.env'))) loadEnvFile(join(ROOT, '.env'))
+const WORKER_DIR = import.meta.dirname
+if (existsSync(join(ROOT, '.env'))) {
+  loadEnvFile(join(ROOT, '.env'))
+}
 
-const USAGE = `usage: pnpm staging <command>
+const USAGE = `usage: npm run staging -- <command>
   init                         create the operator token and keyring (once)
-  secrets                      push SHOPIFY_API_KEY/SECRET[/_PREVIOUS], keyring and token with wrangler secret bulk
+  deploy                       build and deploy the Worker with SHOPIFY_API_KEY/SECRET, keyring and token
   url <https://…workers.dev>   remember the deployed URL
   install-url <shop>           print the authorize URL for a shop
   install '<callback url>'     finish an install from the URL the browser landed on
@@ -30,8 +49,8 @@ const USAGE = `usage: pnpm staging <command>
   status <id>
   event <id> <type>
   unlock <keyring|api-secret>
-  keyring-add                  put a new key in front of the staging keyring (new,old) and push it
-  keyring-drop                 keep only the current staging key and push it`
+  keyring-add                  put a new key in front of the staging keyring (new,old) and deploy it
+  keyring-drop                 keep only the current staging key and deploy it`
 
 const { positionals } = parseArgs({ allowPositionals: true, options: {} })
 const [command, ...rest] = positionals
@@ -40,8 +59,8 @@ switch (command) {
   case 'init':
     init()
     break
-  case 'secrets':
-    secrets()
+  case 'deploy':
+    deploy()
     break
   case 'url':
     save({ ...load(), url: arg(0, 'url').replace(/\/+$/, '') })
@@ -69,14 +88,14 @@ switch (command) {
   case 'keyring-add': {
     const staging = load()
     save({ ...staging, encryptionKeys: `${randomBytes(32).toString('base64')},${staging.encryptionKeys}` })
-    secrets()
+    deploy()
     break
   }
   case 'keyring-drop': {
     const staging = load()
     const [current] = staging.encryptionKeys.split(',')
     save({ ...staging, encryptionKeys: current ?? die('empty staging keyring') })
-    secrets()
+    deploy()
     break
   }
   case 'unlock':
@@ -87,47 +106,55 @@ switch (command) {
 }
 
 function init(): void {
-  if (existsSync(STATE)) die(`${STATE} exists: keep it (it holds the staging keyring)`)
+  if (existsSync(STATE)) {
+    die(`${STATE} exists: keep it (it holds the staging keyring)`)
+  }
   save({ operatorToken: randomBytes(32).toString('base64url'), encryptionKeys: randomBytes(32).toString('base64') })
   console.log(`wrote ${STATE}`)
 }
 
-/** Pipes the Worker's secrets to `wrangler secret bulk` on stdin: one deploy, no file on disk. */
-function secrets(): void {
+/** Builds and deploys the Worker, its secrets piped to `cf deploy` on stdin: one deploy, no file on disk. */
+function deploy(): void {
   const staging = load()
-  const values: Record<string, string> = {
+  const values: Secrets = {
     SHOPIFY_API_KEY: env('SHOPIFY_API_KEY'),
     SHOPIFY_API_SECRET: env('SHOPIFY_API_SECRET'),
     SHOPIFY_SESSION_ENCRYPTION_KEYS: staging.encryptionKeys,
     OPERATOR_TOKEN: staging.operatorToken,
   }
-  const previous = process.env.SHOPIFY_API_SECRET_PREVIOUS?.trim()
-  if (previous) values.SHOPIFY_API_SECRET_PREVIOUS = previous
-  const result = spawnSync('pnpm', ['exec', 'wrangler', 'secret', 'bulk', '-c', CONFIG], {
-    cwd: ROOT,
+  const result = spawnSync('npx', ['cf', 'deploy', '--secrets-file', '/dev/stdin'], {
+    cwd: WORKER_DIR,
     input: JSON.stringify(values),
     stdio: ['pipe', 'inherit', 'inherit'],
   })
-  if (result.status !== 0) die('wrangler secret bulk failed')
-  console.log(`pushed: ${Object.keys(values).join(', ')}`)
+  if (result.status !== 0) {
+    die('cf deploy failed')
+  }
+  console.log(`deployed with: ${Object.keys(values).join(', ')}`)
 }
 
-async function call(method: string, path: string, payload?: unknown): Promise<unknown> {
+async function call(method: string, path: string, payload?: unknown): Promise<Schema.Json> {
   const staging = load()
-  if (!staging.url) die('run: pnpm staging url <deployed URL>')
+  if (!staging.url) {
+    die('run: npm run staging -- url <deployed URL>')
+  }
   const res = await fetch(`${staging.url}${path}`, {
     method,
     headers: { authorization: `Bearer ${staging.operatorToken}`, 'content-type': 'application/json' },
     ...(payload !== undefined && { body: JSON.stringify(payload) }),
   })
   const value: unknown = await res.json().catch(() => ({ status: res.status }))
-  if (!res.ok) die(`${method} ${path}: HTTP ${res.status} ${JSON.stringify(value)}`)
-  return value
+  if (!res.ok) {
+    die(`${method} ${path}: HTTP ${res.status} ${JSON.stringify(value)}`)
+  }
+  return decodeJson(value)
 }
 
 function load(): Staging {
-  if (!existsSync(STATE)) die('run: pnpm staging init')
-  return JSON.parse(readFileSync(STATE, 'utf8')) as Staging
+  if (!existsSync(STATE)) {
+    die('run: npm run staging -- init')
+  }
+  return decodeStaging(readFileSync(STATE, 'utf8'))
 }
 
 function save(value: Staging): void {

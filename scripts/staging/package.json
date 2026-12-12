@@ -1,0 +1,16 @@
+{
+  "name": "shop-sessions-staging",
+  "private": true,
+  "description": "Staging Worker for the rotation Workflow rehearsal (README.md). A workspace of the package, never published.",
+  "type": "module",
+  "scripts": {
+    "build": "cf build",
+    "kv": "cf kv namespaces create --title shop-sessions-staging-SESSION",
+    "deploy": "cf deploy"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "2.0.3",
+    "cf": "1.1.0",
+    "vite": "^8.4.2"
+  }
+}

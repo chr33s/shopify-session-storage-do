@@ -1,8 +1,11 @@
 import { runInDurableObject } from 'cloudflare:test'
 import { env } from 'cloudflare:workers'
-import { beforeEach } from 'vitest'
+import { beforeEach } from '@effect/vitest'
+import { Effect } from 'effect'
+import { Digest } from 'effect/crypto'
 
 import type { ShopSessionsDurableObject } from '../../src/durable-object.js'
+import { fingerprint } from '../../src/fingerprint.js'
 import type { SessionParams } from '../../src/types.js'
 import type { Env } from './entry.js'
 import { clock, fakeShopify } from './fake-shopify.js'
@@ -14,6 +17,14 @@ export const DAY = 24 * HOUR
 
 export const fake = fakeShopify()
 export { clock }
+
+/** Awaits a promise from the platform (an RPC stub, KV, the test pool); a rejection fails the test. */
+export const rpc = <P extends PromiseLike<unknown>>(call: () => P): Effect.Effect<Awaited<P>> =>
+  Effect.promise((): Promise<Awaited<P>> => Promise.resolve(call()))
+
+/** Token fingerprint, as the object computes it. */
+export const fp = (token: string): Effect.Effect<string> =>
+  fingerprint(token).pipe(Effect.provide(Digest.layerWebCrypto))
 
 /** Resets the fake Shopify and the clock before every test of the importing file. */
 export function useFreshFake(): void {
@@ -54,39 +65,56 @@ export function exchangeSession(shop: string, pair: Pair, expiresInMs = pair.exp
 }
 
 /** Exchanges a pair with the fake and stores it, as the library would. */
-export async function installShop(shop: string, expiresInMs?: number): Promise<{ stub: Stub; pair: Pair }> {
+export const installShop = Effect.fnUntraced(function* (shop: string, expiresInMs?: number) {
   const stub = stubFor(shop)
   const pair = fake.exchange(shop)
-  const result = await stub.putSession({ shop, session: exchangeSession(shop, pair, expiresInMs) })
-  if (result.status !== 'stored') throw new Error(`putSession answered ${result.status}`)
+  const result = yield* rpc(() => stub.putSession({ shop, session: exchangeSession(shop, pair, expiresInMs) }))
+  if (result.status !== 'stored') {
+    return yield* Effect.die(new Error(`putSession answered ${result.status}`))
+  }
   return { stub, pair }
-}
+})
 
 /** The object's raw storage and alarm. */
-export function inspect(stub: Stub): Promise<{ keys: string[]; alarm: number | null }> {
-  return runInDurableObject(stub, async (_instance: ShopSessionsDurableObject, state) => ({
-    keys: [...(await state.storage.list()).keys()],
-    alarm: await state.storage.getAlarm(),
-  }))
-}
+export const inspect = (stub: Stub): Effect.Effect<{ keys: Array<string>; alarm: number | null }> =>
+  rpc(() =>
+    runInDurableObject(stub, async (_instance: ShopSessionsDurableObject, state) => ({
+      keys: [...(await state.storage.list()).keys()],
+      alarm: await state.storage.getAlarm(),
+    })),
+  )
 
-type Internals = { shell: { pending?: { core: Promise<{ inflight?: Promise<unknown> }> } } }
-
-/** Waits for the object's in-flight token call, if any, to be applied. Reaches into the core: tests only. */
-export function settle(stub: Stub): Promise<void> {
-  return runInDurableObject(stub, async (instance: ShopSessionsDurableObject) => {
-    const core = await (instance as unknown as Internals).shell.pending?.core.catch(() => undefined)
-    await core?.inflight?.catch(() => undefined)
+/** Polls `check` every 20 ms until it holds, failing the test after `timeoutMs`. */
+export const waitFor = (check: Effect.Effect<boolean>, what: string, timeoutMs = 5000): Effect.Effect<void> =>
+  Effect.suspend(() => {
+    const deadline = Date.now() + timeoutMs
+    const poll: Effect.Effect<void> = Effect.flatMap(check, (done) => {
+      if (done) {
+        return Effect.void
+      }
+      if (Date.now() > deadline) {
+        return Effect.die(new Error(`timed out waiting for ${what}`))
+      }
+      return Effect.andThen(Effect.sleep(20), poll)
+    })
+    return poll
   })
-}
 
-export async function waitFor(check: () => Promise<boolean>, what: string, timeoutMs = 5_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs
-  while (!(await check())) {
-    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`)
-    await new Promise((resolve) => setTimeout(resolve, 20))
-  }
-}
+/**
+ * Waits until fake Shopify has answered every call for the shop and `describe` shows no token call pending, so the
+ * object has applied (or, after a destroy, dropped) the outcome.
+ */
+export const settle = (stub: Stub, shop: string): Effect.Effect<void> =>
+  Effect.andThen(
+    waitFor(
+      Effect.sync(() => fake.inFlight(shop) === 0),
+      'Shopify to answer',
+    ),
+    waitFor(
+      rpc(() => stub.describe({ shop })).pipe(Effect.map((status) => status.attemptPending !== true)),
+      'the token call to be applied',
+    ),
+  )
 
 /** A KVSessionStorage value (`Session.toPropertyArray(true)`) for an offline session. */
 export function legacyValue(shop: string, fields: Record<string, string | number | boolean>): string {
@@ -99,17 +127,20 @@ export function legacyValue(shop: string, fields: Record<string, string | number
   ])
 }
 
-export async function putLegacy(shop: string, fields: Record<string, string | number | boolean>): Promise<void> {
-  await env.LEGACY.put(`offline_${shop}`, legacyValue(shop, fields))
-  await env.LEGACY.put(`shop:${shop}`, JSON.stringify([`offline_${shop}`]))
-}
+export const putLegacy = Effect.fnUntraced(function* (shop: string, fields: Record<string, string | number | boolean>) {
+  yield* rpc(() => env.LEGACY.put(`offline_${shop}`, legacyValue(shop, fields)))
+  yield* rpc(() => env.LEGACY.put(`shop:${shop}`, JSON.stringify([`offline_${shop}`])))
+})
 
-export async function legacyKeys(shop: string): Promise<string[]> {
-  const keys = []
-  for (const key of [`offline_${shop}`, `shop:${shop}`]) if ((await env.LEGACY.get(key)) !== null) keys.push(key)
+export const legacyKeys = Effect.fnUntraced(function* (shop: string) {
+  const keys: Array<string> = []
+  for (const key of [`offline_${shop}`, `shop:${shop}`]) {
+    if ((yield* rpc(() => env.LEGACY.get(key))) !== null) {
+      keys.push(key)
+    }
+  }
   return keys
-}
+})
 
-export function marker(shop: string) {
-  return env.REGISTRY.getWithMetadata<{ since: number }>(`shop-session:${shop}`)
-}
+export const marker = (shop: string) =>
+  rpc(() => env.REGISTRY.getWithMetadata<{ since: number }>(`shop-session:${shop}`))

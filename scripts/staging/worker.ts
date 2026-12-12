@@ -1,13 +1,30 @@
 // Staging Worker for rehearsing the rotation Workflow against a real store: the Durable Object, the Workflow and
 // bearer-token operator routes, built from src/. Not an app (no webhooks, no UI). See scripts/staging/README.md.
 
+import { Option, Schema } from 'effect'
+
 import { DurableObjectSessionStorage } from '../../src/adapter.js'
 import { createShopSessionsDurableObject } from '../../src/durable-object.js'
 import type { ShopSessionsDurableObject } from '../../src/durable-object.js'
 import { canonicalShop } from '../../src/shop.js'
 import { createTokenClient } from '../../src/token-client.js'
 import { createRotateSecretsWorkflow, rotationKeys } from '../../src/workflow.js'
-import type { RotationKind, RotationParams } from '../../src/workflow.js'
+import type { RotationParams } from '../../src/workflow.js'
+
+// What the operator API reads from request and response bodies.
+const field = Schema.optionalKey(Schema.Unknown)
+const decodeJson = Schema.decodeUnknownOption(Schema.Json)
+const decodeEventBody = Schema.decodeUnknownOption(Schema.Struct({ type: field }))
+const decodeInstallBody = Schema.decodeUnknownOption(Schema.Struct({ callbackUrl: field }))
+const decodeAccessToken = Schema.decodeUnknownOption(Schema.Struct({ access_token: Schema.String }))
+/** RotationParams' shape (the Workflow checks the values). */
+const decodeRotationParams = Schema.decodeUnknownOption(
+  Schema.Struct({
+    kind: Schema.Literals(['keyring', 'api-secret']),
+    canaryShop: Schema.String,
+    stages: Schema.optionalKey(Schema.mutable(Schema.Array(Schema.Finite))),
+  }),
+)
 
 export type Env = {
   SHOP_SESSIONS: DurableObjectNamespace<ShopSessionsDurableObject<Env>>
@@ -17,7 +34,7 @@ export type Env = {
   SHOPIFY_API_SECRET: string
   SHOPIFY_SESSION_ENCRYPTION_KEYS: string
   OPERATOR_TOKEN: string
-  /** Short keyring retention for the rehearsal (wrangler.jsonc vars). */
+  /** Short keyring retention for the rehearsal (cloudflare.config.ts). */
   KEYRING_RETENTION?: string
 }
 
@@ -40,26 +57,40 @@ export const RotateSecrets = createRotateSecretsWorkflow<Env>({
 
 export default {
   async fetch(request, env): Promise<Response> {
-    if (!(await authorized(request, env))) return json({ error: 'unauthorized' }, 401)
+    if (!(await authorized(request, env))) {
+      return json({ error: 'unauthorized' }, 401)
+    }
     const url = new URL(request.url)
     const parts = url.pathname.split('/').filter(Boolean)
     try {
-      if (request.method === 'GET' && url.pathname === '/install-url') return await installUrl(url, env)
-      if (request.method === 'POST' && url.pathname === '/install') return await install(request, env)
-      if (request.method === 'GET' && url.pathname === '/describe') return await describe(url, env)
-      if (request.method === 'POST' && url.pathname === '/rotations') return await start(request, env)
+      if (request.method === 'GET' && url.pathname === '/install-url') {
+        return await installUrl(url, env)
+      }
+      if (request.method === 'POST' && url.pathname === '/install') {
+        return await install(request, env)
+      }
+      if (request.method === 'GET' && url.pathname === '/describe') {
+        return await describe(url, env)
+      }
+      if (request.method === 'POST' && url.pathname === '/rotations') {
+        return await start(request, env)
+      }
       if (parts[0] === 'rotations' && parts[1] && parts.length === 2 && request.method === 'GET') {
         return json(await (await env.ROTATE_SECRETS.get(parts[1])).status())
       }
       if (parts[0] === 'rotations' && parts[1] && parts[2] === 'events' && request.method === 'POST') {
-        const { type } = await body<{ type?: unknown }>(request)
-        if (typeof type !== 'string') return json({ error: 'type is required' }, 400)
+        const type = Option.getOrUndefined(decodeEventBody(await body(request)))?.type
+        if (typeof type !== 'string') {
+          return json({ error: 'type is required' }, 400)
+        }
         await (await env.ROTATE_SECRETS.get(parts[1])).sendEvent({ type, payload: {} })
         return json({ sent: type })
       }
       if (parts[0] === 'locks' && parts[1] && request.method === 'DELETE') {
-        if (parts[1] !== 'keyring' && parts[1] !== 'api-secret') return json({ error: 'unknown kind' }, 400)
-        await env.SESSION.delete(rotationKeys(parts[1] as RotationKind).lock)
+        if (parts[1] !== 'keyring' && parts[1] !== 'api-secret') {
+          return json({ error: 'unknown kind' }, 400)
+        }
+        await env.SESSION.delete(rotationKeys(parts[1]).lock)
         return json({ deleted: parts[1] })
       }
       return json({ error: 'not found' }, 404)
@@ -72,14 +103,18 @@ export default {
 async function authorized(request: Request, env: Env): Promise<boolean> {
   const given = request.headers.get('authorization') ?? ''
   const expected = `Bearer ${env.OPERATOR_TOKEN}`
-  if (!env.OPERATOR_TOKEN) return false
+  if (!env.OPERATOR_TOKEN) {
+    return false
+  }
   const [a, b] = await Promise.all([digest(given), digest(expected)])
   return sameDigest(a, b)
 }
 
 async function installUrl(url: URL, env: Env): Promise<Response> {
   const shop = canonicalShop(url.searchParams.get('shop') ?? '')
-  if (!shop) return json({ error: 'shop must be a *.myshopify.com domain' }, 400)
+  if (!shop) {
+    return json({ error: 'shop must be a *.myshopify.com domain' }, 400)
+  }
   const state = crypto.randomUUID()
   const authorize = new URL(`https://${shop}/admin/oauth/authorize`)
   authorize.search = new URLSearchParams({
@@ -95,15 +130,19 @@ async function installUrl(url: URL, env: Env): Promise<Response> {
 
 /** Verifies the pasted callback, exchanges the code, migrates the legacy token and stores the expiring pair. */
 async function install(request: Request, env: Env): Promise<Response> {
-  const { callbackUrl } = await body<{ callbackUrl?: unknown }>(request)
-  if (typeof callbackUrl !== 'string' || !URL.canParse(callbackUrl)) return json({ error: 'callbackUrl' }, 400)
+  const callbackUrl = Option.getOrUndefined(decodeInstallBody(await body(request)))?.callbackUrl
+  if (typeof callbackUrl !== 'string' || !URL.canParse(callbackUrl)) {
+    return json({ error: 'callbackUrl' }, 400)
+  }
   const query = new URL(callbackUrl).searchParams
   const shop = canonicalShop(query.get('shop') ?? '')
   const state = query.get('state') ?? ''
   if (!shop || (await env.SESSION.get(`${STATE_PREFIX}${state}`)) !== shop) {
     return json({ error: 'unknown or expired state' }, 400)
   }
-  if (!(await validHmac(query, env.SHOPIFY_API_SECRET))) return json({ error: 'bad hmac' }, 400)
+  if (!(await validHmac(query, env.SHOPIFY_API_SECRET))) {
+    return json({ error: 'bad hmac' }, 400)
+  }
   await env.SESSION.delete(`${STATE_PREFIX}${state}`)
 
   const exchanged = await fetch(`https://${shop}/admin/oauth/access_token`, {
@@ -115,8 +154,10 @@ async function install(request: Request, env: Env): Promise<Response> {
       code: query.get('code'),
     }),
   })
-  const token = ((await exchanged.json().catch(() => ({}))) as { access_token?: unknown }).access_token
-  if (!exchanged.ok || typeof token !== 'string') return json({ error: `code exchange: HTTP ${exchanged.status}` }, 502)
+  const token = Option.getOrUndefined(decodeAccessToken(await exchanged.json().catch(() => ({}))))?.access_token
+  if (!exchanged.ok || typeof token !== 'string') {
+    return json({ error: `code exchange: HTTP ${exchanged.status}` }, 502)
+  }
 
   const migrated = await createTokenClient({
     apiKey: env.SHOPIFY_API_KEY,
@@ -144,13 +185,18 @@ async function install(request: Request, env: Env): Promise<Response> {
 
 async function describe(url: URL, env: Env): Promise<Response> {
   const shop = canonicalShop(url.searchParams.get('shop') ?? '')
-  if (!shop) return json({ error: 'shop must be a *.myshopify.com domain' }, 400)
+  if (!shop) {
+    return json({ error: 'shop must be a *.myshopify.com domain' }, 400)
+  }
   return json(await storage(env).describe(shop))
 }
 
 async function start(request: Request, env: Env): Promise<Response> {
-  // The Workflow validates the params itself and fails the instance on bad ones.
-  const params = (await body<RotationParams>(request)) as RotationParams
+  // The shape is checked here; the Workflow checks the rest itself and fails the instance on bad values.
+  const params = Option.getOrUndefined(decodeRotationParams(await body(request)))
+  if (!params) {
+    return json({ error: 'expected { kind: "keyring" | "api-secret", canaryShop, stages? }' }, 400)
+  }
   const instance = await env.ROTATE_SECRETS.create({ params })
   return json({ id: instance.id, status: await instance.status() })
 }
@@ -177,7 +223,9 @@ function sameDigest(a: ArrayBuffer, b: ArrayBuffer): boolean {
   const x = new Uint8Array(a)
   const y = new Uint8Array(b)
   let diff = x.length ^ y.length
-  for (let i = 0; i < x.length; i++) diff |= (x[i] as number) ^ (y[i] as number)
+  for (let i = 0; i < x.length; i++) {
+    diff |= (x[i] ?? 0) ^ (y[i] ?? 0)
+  }
   return diff === 0
 }
 
@@ -186,12 +234,13 @@ async function digest(value: string): Promise<ArrayBuffer> {
 }
 
 function encode(value: string): Uint8Array<ArrayBuffer> {
-  return new TextEncoder().encode(value) as Uint8Array<ArrayBuffer>
+  return new TextEncoder().encode(value)
 }
 
-async function body<T>(request: Request): Promise<Partial<T>> {
+/** The request's JSON body; `{}` when it has none or isn't JSON. */
+async function body(request: Request): Promise<Schema.Json> {
   const value: unknown = await request.json().catch(() => ({}))
-  return typeof value === 'object' && value !== null ? (value as Partial<T>) : {}
+  return Option.getOrElse(decodeJson(value), () => ({}))
 }
 
 function json(value: unknown, status = 200): Response {

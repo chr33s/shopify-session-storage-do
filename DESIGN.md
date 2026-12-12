@@ -1,4 +1,4 @@
-# Design: `@optizio/shopify-session-storage-do`
+# Design: `@chr33s/shopify-session-storage-do`
 
 A Shopify `SessionStorage` for Cloudflare Workers that keeps each shop's offline
 session in its own Durable Object. The Durable Object is the only place that
@@ -70,9 +70,12 @@ Shopify
   also accepted); migration `400 invalid_subject_token` /
   `invalid_requested_token_type`. A wrong client secret answers `400
   invalid_request`, an unknown client id `400 application_cannot_be_found`,
-  so a `401` never means configuration. Transient: network, timeout, `5xx`,
-  `429`, challenge pages. Shop state: `402`, `423`, `404`. Other `4xx`/`3xx`:
-  configuration.
+  so bad credentials never answer `401` and a refresh `401` with one of the
+  two codes above is safe to treat as a dead chain. Transient: network,
+  timeout, `5xx`, `429`, challenge pages. Shop state: `402`, `423`, `404`.
+  Other `4xx`/`3xx`, including a refresh `401` with any other code or no JSON
+  body: configuration, which holds the chain instead of retiring a refresh
+  token Shopify may still honour.
 - Migration invalidates the legacy token at once; the identical request within
   7 days returns the same pair. Responses may omit `scope`.
 - From 2027-01-01 legacy tokens get `403` on the Admin API (no 401, so the
@@ -117,8 +120,10 @@ Cloudflare
 
 ## 3. Package shape
 
-Repo/package `@optizio/shopify-session-storage-do`, MIT, ESM, pnpm,
-TypeScript 5.9, Vitest 4, style: single quotes, no semicolons, width 120.
+Repo/package `@chr33s/shopify-session-storage-do`, MIT, ESM, npm, Node ≥ 24
+for development, Effect 4.2 (internals), TypeScript 7 (`@effect/tsgo`), Vitest 5
+with `@effect/vitest`, oxlint (type-aware and type-check) and oxfmt; style:
+single quotes, no semicolons, width 120.
 
 Entry points
 - `.` — `DurableObjectSessionStorage`, `migrateLegacySessions`,
@@ -126,21 +131,88 @@ Entry points
 - `./durable-object` — `createShopSessionsDurableObject`.
 - `./workflow` — `createRotateSecretsWorkflow` (§7.3), `rotationKeys`, types.
 
-Peer `@shopify/shopify-api` `^15.0.0`. No runtime dependencies.
+Peer `@shopify/shopify-api` `^15.0.0`. One runtime dependency, `effect`, pinned
+to an exact version (the package uses modules Effect marks unstable:
+`effect/http`). The public API stays Promise-based; no consumer sees an Effect.
 
 Source
 - `src/shop.ts` canonical shop domains.
-- `src/crypto.ts` keyring, seal/open, fingerprints, credential fingerprint.
+- `src/schema.ts` the record, RPC contract and token-call result as Effect Schemas; `src/types.ts` re-exports
+  their types.
+- `src/crypto.ts` keyring (`effect/crypto`: AES-256-GCM, HMAC kids); `src/fingerprint.ts` token and credential
+  fingerprints (SHA-256).
 - `src/token-client.ts` Shopify OAuth calls and classification.
-- `src/app-token.ts` client assertions for the application-only grant.
-- `src/core/record.ts` record type, pure merge rules, schedule, backoff.
-- `src/core/shop-sessions.ts` orchestrator (injected storage/alarm/clock/KV/
-  token client/crypto; Node-testable).
-- `src/durable-object.ts` DurableObject shell.
+- `src/app-token.ts` client assertions for the application-only grant (`effect/jose`).
+- `src/core/record.ts` record type, pure merge rules, schedule, backoff (plain
+  functions, no Effect).
+- `src/services/*` Effect services for everything the core touches: the record
+  store and its critical sections, keyring, token endpoint, registry and
+  legacy KV, reporter, background work, shop configuration.
+- `src/core/*` the orchestrator as Effect functions over those services
+  (`instance.ts` per-instance state, single flights, caller-wait budget;
+  `token-call`, `chain`, `fallback`, `primary`, `put`, `alarm`, `lifecycle`,
+  `legacy-import`); `shop-sessions.ts` the `ShopSessions` service, its layer and
+  the Promise façade the shell runs it through. Node-testable.
+- `src/durable-object.ts` DurableObject shell (one `ManagedRuntime` per
+  instance).
 - `src/adapter.ts`, `src/backfill.ts`, `src/rollover.ts`, `src/types.ts`
   (shared contracts).
 - `src/rotation.ts` the rotation flows (§7.3; the step and failure type are
   injected, so Node-testable); `src/workflow.ts` its Workflow shell.
+
+### 3.1 Runtime
+
+The core is Effect code; everything outside it stays as callers expect.
+
+- **Boundary.** Shopify's library and Durable Object RPC are Promise-based, so
+  the public API is too. The shell builds the core as one layer from `ctx` and
+  `env` (keyring, token endpoints, signer, fingerprint and every configuration
+  check; a broken configuration is a `ConfigurationError`, thrown to RPC as a
+  `ShopSessionError`) in one `ManagedRuntime` per instance, and rethrows a
+  failure's original error. Effect runs to a Promise only at the edges: RPC,
+  the fleet functions, Workflow steps, and the Promise clients the operator
+  scripts use.
+- **Outcomes are values.** Expected outcomes (`{ status, … }`,
+  `TokenCallResult`) stay data: they are stored and returned (§4.2). Only
+  infrastructure failures are errors, `StorageError` and `KvError` carrying
+  their cause; programming errors are defects.
+- **Pure rules stay pure.** `core/record.ts` is the decision table, plain
+  functions; Effect is used for I/O, concurrency and composition around it.
+- **Services.** One per dependency (`ShopConfig`, `RecordStore`, `Keyring`,
+  `Tokens`, `AppTokens` (optional), `Registry`, `LegacyStore`, `Reporter`,
+  `Background`) plus `Instance` (per-instance state: `version`, holds, and a
+  `FiberHandle` per single flight: the token call, the import, the mint).
+  Background work runs in a `FiberSet` under `ctx.waitUntil`. Tests provide
+  fakes for the same services.
+- **Logging.** Through Effect's logger: one logger layer writes each line as
+  the package's JSON (`{ source, message, ...context }`, context as log
+  annotations); `Reporter` adds the app's `report` hook. Reports decided inside
+  a critical section are collected and published right after it.
+- **Critical sections are not Effect code** (§5): an Effect step may yield to
+  the scheduler on a timer, which in a Durable Object lets another event in.
+  The runtime also uses a microtask scheduler, as defence in depth only.
+- **Time.** `Clock` reads the logical time (`options.now` in tests); waits use
+  real timers. The caller-wait budget is measured on the monotonic clock.
+- **Data.** Types derive from the Schemas in `schema.ts` and are `readonly`.
+  Values read from storage are checked against them (`Schema.is`, nothing
+  stripped) and fail the call if they don't match; token responses and JWKs
+  are decoded with Schema at the boundary.
+- **Crypto.** `effect/crypto` (AES-256-GCM, HMAC-SHA-256 kids, SHA-256
+  fingerprints, random IVs) and `effect/jose` (the ES256/RS256 assertion).
+  Golden tests pin the bytes: ciphertexts and kids written before the move
+  still open and match, and new ones open with plain WebCrypto.
+- **Not used.** `@effect/platform-cloudflare` runs Effect Cluster on its own
+  Durable Object classes and storage; this package is a class embedded in
+  someone else's Worker, with its own storage format. `effect/workflow` would
+  change the durability of rotation instances already running on Cloudflare
+  Workflows (§7.3).
+- **Pinning.** `effect` is pinned exactly: `effect/http`, `effect/crypto` and
+  `effect/jose` are marked unstable and may change in a patch. `@effect/tsgo`
+  ships patched builds for exact `typescript`, `oxlint` and `oxlint-tsgolint`
+  versions, so those four move together.
+- **Size.** Effect adds about 400 KB minified to a Worker that bundles the
+  Durable Object (mostly `Schema` and `effect/http`); the staging Worker grew
+  from 168 KB (40 KB gzipped) to 1.28 MB (269 KB gzipped) unminified.
 
 ## 4. Public API
 
@@ -169,7 +241,7 @@ describe(shop): Promise<ShopSessionStatus>        // no secrets
   500 and Shopify retries; other handlers succeed.
 
 Every session the adapter returns carries a non-enumerable tag under
-`Symbol.for('@optizio/shopify-session-storage-do')` = `{ tokenFp }`. It is not
+`Symbol.for('@chr33s/shopify-session-storage-do')` = `{ tokenFp }`. It is not
 persisted by anything (`toPropertyArray` ignores symbols). `storeSession` and
 `reportUnauthorized` send it, so the object can tell a session it issued (written
 back by app code or by `invalidateAccessToken`) from a new library exchange.
@@ -212,8 +284,16 @@ repeats a report the other made on the same instance within the hour.
 
 Storage keys: `record`, and `alarm-error` (`{ count, reportedAt? }`, the alarm
 handler's consecutive failures, present only while it fails). Critical sections
-are `read record → decide → put` with no non-storage await inside. Crypto and
-fetches happen before the read. An in-memory `version` counter is bumped (after
+are `read record → decide → put` with no non-storage await inside. They hold by
+construction: a section is a plain synchronous function run in
+`ctx.storage.transactionSync` over the synchronous KV API (so the class must be
+SQLite-backed; the shell fails closed with `kv_storage` otherwise), and cannot
+await anything, not even an Effect step (whose scheduler may yield on a timer).
+The alarm API is async only: a section that decides from the alarm gets it read
+inside the lock just before it, and alarm changes it asks for run right after
+it, in the same native async function, so every await under the lock is a
+storage await. A semaphore serialises sections across fibers of one event.
+Crypto and fetches happen before the read. An in-memory `version` counter is bumped (after
 the write) on every token replacement and every destroy; work that spans a
 non-storage await captures it first and discards its result if it moved. Since
 every bumping write stores only values this instance sealed or opened, a record
@@ -713,12 +793,12 @@ are `runRotation(params, step, deps)` in `src/rotation.ts`, with `step` and
 
 ## 8. App integration
 
-- `wrangler.toml`: `SHOP_SESSIONS` binding at the top level and in every
-  `[env.*]`; `[[migrations]] new_sqlite_classes = ["ShopSessions"]` under the
-  next free tag; `[secrets] required = ["SHOPIFY_API_SECRET",
-  "SHOPIFY_SESSION_ENCRYPTION_KEYS"]` at the top level and per env;
-  `SHOP_SESSIONS_LEGACY_IMPORT` / `SHOP_SESSIONS_MIGRATE` vars and the
-  `triggers` only in env blocks.
+- `cloudflare.config.ts`: `SHOP_SESSIONS` binding and
+  `exports.ShopSessions = exports.durableObject({ storage: 'sqlite' })` in every
+  mode; `SHOPIFY_API_SECRET` and `SHOPIFY_SESSION_ENCRYPTION_KEYS` declared with
+  `bindings.secret()`; `SHOP_SESSIONS_LEGACY_IMPORT` / `SHOP_SESSIONS_MIGRATE`
+  vars and the scheduled trigger only in deployed modes (`production`,
+  `preview`). Wrangler configs convert with `cf migrate`.
 - Worker entry:
   ```ts
   export const ShopSessions = createShopSessionsDurableObject<Env>({ registry: env => ({ kv: env.SESSION }), legacyKv, migrateLegacy, report })
@@ -748,6 +828,37 @@ are `runRotation(params, step, deps)` in `src/rotation.ts`, with `step` and
 
 ## 9. Testing
 
+All suites use `@effect/vitest`. The core runs on an Effect-native harness
+(`test/node/core/fakes.ts`): the production layers over fakes that implement
+the services directly, a logical clock and real timers, as in production.
+Golden tests pin the stored bytes (§3.1); the critical sections, single
+flights and the caller-wait budget have their own tests under `TestClock`.
+
+Property tests (`it.prop`, inputs generated from Schemas):
+- The decision rules (`core/record.ts`): `decideGet` never serves an invalid,
+  quarantined, expired or post-cutoff token and calls only when allowed;
+  alarms are never sooner than a minute; backoffs are bounded and never
+  shorter for more failures; renewals stay in their jitter window; failure
+  episodes count and report as §6.4 says; alternates stay capped, unique and
+  free of the current token; the legacy parser never throws.
+- The token endpoint: any status, body and headers classify to a well-formed
+  result whose failure codes are machine codes (no body text), with
+  `Retry-After` clamped and status classes as §2 lays out.
+- The keyring and shop domains: seal/open round-trips, binds the associated
+  data, refuses a flipped bit or an unknown kid; `validateKeyring` never
+  throws; canonical shops are stable and round-trip through offline ids.
+- Model-based (`test/node/core/model.test.ts`): random sequences of exchanges,
+  loads, concurrent bursts, alarms, 401 reports, evictions, uninstalls, time
+  and outages (unprocessed and lost answers) against a model of Shopify's
+  rotation rules. After every step: no unexpected error; records match their
+  schema; one token call at a time, and a burst never presents a refresh token
+  twice; the marker exists exactly when the record does; a refresh token
+  Shopify still honours is never lost; quarantine only for a retired chain;
+  only tokens Shopify issued, unexpired and not reported unauthorized, are
+  served. It catches, among others, independent token calls per caller,
+  quarantine on outages, keeping the presented refresh token after a success
+  and dropping an exchange filed as an alternate.
+
 - Node: crypto, token client (every class, missing fields, HTML 5xx,
   `Retry-After`, redirects, host check, timeout, no secrets in reports),
   merge rules (each branch, issued vs library, alternates, chainOriginExpires),
@@ -774,7 +885,9 @@ are `runRotation(params, step, deps)` in `src/rotation.ts`, with `step` and
   presented refresh token; a sweep over real objects (expiring and legacy);
   the fallback against a fake that verifies assertions (secret revocation,
   renewal, a 401 report, an uninstalled shop, a revoked key); Sentry wrapper
-  type test.
+  type test; a record written by 0.2.x through the async storage API served
+  and refreshed; one object under concurrent RPCs (refresh, exchanges, reports,
+  a destroy) left consistent.
 
 ## Changes after code review
 
@@ -840,3 +953,12 @@ are `runRotation(params, step, deps)` in `src/rotation.ts`, with `step` and
    first) and `credentials.credFp`. The optional rotation Workflow (§7.3,
    `./workflow`) checks deploys against them.
 4. A refresh `401 invalid_grant` is terminal (§2), as `401 invalid_request` was.
+5. Internals in Effect 4 (§3.1): services, layers and Effect functions in place
+   of the orchestrator class; the public API, stored data and outcomes are
+   unchanged.
+6. Critical sections are synchronous transactions on the SQLite storage API
+   (§5). The class must be SQLite-backed; otherwise every call fails with
+   `kv_storage`.
+7. Types derive from Schemas and are `readonly`; stored values are checked
+   against them on read (§3.1).
+8. Crypto on `effect/crypto` and `effect/jose`, byte-compatible (§3.1).

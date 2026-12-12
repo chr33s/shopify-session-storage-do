@@ -2,21 +2,34 @@
 // ever serves the shop it is named after. This is the one module that imports `cloudflare:workers`.
 
 import { DurableObject } from 'cloudflare:workers'
+import { Clock, Effect, Layer, ManagedRuntime, Predicate } from 'effect'
+import { Digest } from 'effect/crypto'
 
-import { AppTokenKeyError, createAssertionSigner } from './app-token.js'
-import { HOUR, alarmErrorDelay } from './core/record.js'
-import { ShopSessions } from './core/shop-sessions.js'
-import { KeyringError, createKeyring } from './crypto.js'
+import { assertionSigner } from './app-token.js'
+import { Instance, errorName } from './core/instance.js'
+import { CALLER_WAIT, HOUR, MINT_RETRY_BACKOFF_MS, alarmErrorDelay } from './core/record.js'
+import { ShopSessions, handleFor } from './core/shop-sessions.js'
+import type { ShopSessionsHandle } from './core/shop-sessions.js'
+import { keyringFor } from './crypto.js'
+import { ConfigurationError, causeOf } from './errors.js'
 import { credentialFingerprint } from './fingerprint.js'
+import { Background } from './services/background.js'
+import { hostClock, hostRuntime } from './services/clock.js'
+import { CryptoLive } from './services/crypto.js'
+import { Keyring } from './services/keyring.js'
+import { LegacyStore, Registry } from './services/kv.js'
+import { ALARM_ERROR_KEY, RECORD_KEY, RecordStore } from './services/record-store.js'
+import type { StoragePort } from './services/record-store.js'
+import { Reporter, logLine } from './services/reporter.js'
+import { ShopConfig } from './services/shop-config.js'
+import { AppTokens, Tokens, classified } from './services/tokens.js'
 import { canonicalShop } from './shop.js'
-import { createAppTokenClient, createTokenClient } from './token-client.js'
+import { appTokenEndpoint, tokenEndpoint, tokenTransport } from './token-client.js'
 import { DEFAULT_REGISTRY_PREFIX, ShopSessionError } from './types.js'
 import type {
-  AlarmControl,
   AlarmErrors,
   AppTokenKey,
   AppTokenMode,
-  CoreDeps,
   DescribeInput,
   DestroyInput,
   DestroyResult,
@@ -29,7 +42,6 @@ import type {
   KVNamespaceLike,
   PutSessionInput,
   PutSessionResult,
-  RecordStore,
   ReportContext,
   ReportUnauthorizedInput,
   ReportUnauthorizedResult,
@@ -39,7 +51,6 @@ import type {
   ShopSessionStatus,
   ShopSessionsRpc,
   TokenCallResult,
-  TokenClient,
 } from './types.js'
 
 export { ShopSessionError } from './types.js'
@@ -90,9 +101,6 @@ export type ShopSessionsDurableObjectClass<Env = unknown> = new (
   env: Env,
 ) => ShopSessionsDurableObject<Env>
 
-const RECORD_KEY = 'record'
-/** The alarm handler's error state (AlarmErrors), shared by the shell's and the core's catch-alls. */
-const ALARM_ERROR_KEY = 'alarm-error'
 const DEFAULT_LEGACY_CUTOFF = Date.UTC(2027, 0, 1)
 /** When this isolate last reported a broken app token key (see reportAppTokenKey). */
 let appTokenKeyReportedAt = -Infinity
@@ -159,7 +167,7 @@ export function createShopSessionsDurableObject<Env>(
 
 /** Per-instance state behind the RPC methods. One core per instance: it holds `version` and the single flights. */
 class Shell<Env> {
-  private pending: { shop: string; core: Promise<ShopSessions> } | undefined
+  private pending: { shop: string; core: Promise<ShopSessionsHandle> } | undefined
   /** When this instance last reported each configuration error code. */
   private readonly reportedAt = new Map<string, number>()
 
@@ -170,7 +178,7 @@ class Shell<Env> {
   ) {}
 
   /** The core for an RPC call. A configuration error throws on every call and is reported once per instance. */
-  async rpcCore(input: { shop: string }): Promise<ShopSessions> {
+  async rpcCore(input: { shop: string }): Promise<ShopSessionsHandle> {
     try {
       return await this.coreFor(input)
     } catch (error) {
@@ -183,7 +191,7 @@ class Shell<Env> {
   }
 
   /** The core, once `input.shop` is known to name this object. Configuration problems throw on every call. */
-  coreFor(input: { shop: string }): Promise<ShopSessions> {
+  coreFor(input: { shop: string }): Promise<ShopSessionsHandle> {
     const shop: unknown = typeof input === 'object' && input !== null ? input.shop : undefined
     if (typeof shop !== 'string' || canonicalShop(shop, this.shopOptions()) !== shop) {
       return Promise.reject(new TypeError('ShopSessions: input.shop must be a canonical shop domain'))
@@ -198,7 +206,9 @@ class Shell<Env> {
       this.pending = pending
       // A failed build isn't kept: the next call retries it, and throws again until the config is fixed.
       pending.core.catch(() => {
-        if (this.pending === pending) this.pending = undefined
+        if (this.pending === pending) {
+          this.pending = undefined
+        }
       })
     }
     return this.pending.core
@@ -207,8 +217,10 @@ class Shell<Env> {
   /** Never throws because of configuration: it re-arms with the error backoff and reports at most hourly instead. */
   async alarm(): Promise<void> {
     const record = await this.ctx.storage.get<ShopRecord>(RECORD_KEY)
-    if (!record) return
-    let core: ShopSessions
+    if (!record) {
+      return
+    }
+    let core: ShopSessionsHandle
     try {
       core = await this.coreFor({ shop: record.shop })
     } catch (error) {
@@ -235,124 +247,147 @@ class Shell<Env> {
     // reported the same error, which counts too.
     const previous = await storage.get<AlarmErrors>(ALARM_ERROR_KEY)
     const lastReport = Math.max(previous?.reportedAt ?? -Infinity, this.reportedAt.get(code) ?? -Infinity)
-    const errors: AlarmErrors = { count: (previous?.count ?? 0) + 1 }
-    if (now - lastReport >= HOUR) {
-      errors.reportedAt = now
+    const reporting = now - lastReport >= HOUR
+    const errors: AlarmErrors = { count: (previous?.count ?? 0) + 1, reportedAt: reporting ? now : lastReport }
+    if (reporting) {
       this.reportedAt.set(code, now)
       this.emit(report)
     } else {
-      errors.reportedAt = lastReport
       log(report)
     }
     // The build awaited crypto: nothing to re-arm if a destroy got in meanwhile.
-    if ((await storage.get(RECORD_KEY)) === undefined) return
+    if ((await storage.get(RECORD_KEY)) === undefined) {
+      return
+    }
     await storage.put(ALARM_ERROR_KEY, errors)
     await storage.setAlarm(now + alarmErrorDelay(errors.count))
   }
 
-  private async build(shop: string): Promise<ShopSessions> {
+  /**
+   * The core for `shop`: its layer built once in a runtime of its own. A configuration error disposes the runtime
+   * and throws a ShopSessionError, so the next call builds again (and throws again until the config is fixed).
+   */
+  private async build(shop: string): Promise<ShopSessionsHandle> {
+    const runtime = ManagedRuntime.make(this.layer(shop))
+    try {
+      await runtime.context()
+    } catch (error) {
+      await runtime.dispose()
+      const cause = causeOf(error)
+      throw cause instanceof ConfigurationError ? configurationError(cause) : cause
+    }
+    return handleFor(runtime)
+  }
+
+  /** The shop's core over this object's storage and the Worker's env. Fails with ConfigurationError. */
+  private layer(shop: string): Layer.Layer<ShopSessions, ConfigurationError> {
     const { ctx, env, options } = this
-    const apiKey = options.apiKey ? options.apiKey(env) : envString(env, 'SHOPIFY_API_KEY')
-    const apiSecretKey = options.apiSecretKey ? options.apiSecretKey(env) : envString(env, 'SHOPIFY_API_SECRET')
-    const keys = options.encryptionKeys
-      ? options.encryptionKeys(env)
-      : envString(env, 'SHOPIFY_SESSION_ENCRYPTION_KEYS')
-    const appTokenMode = resolveAppTokenMode(options.appTokenMode, env)
-    if (!present(apiKey)) this.fail(shop, 'missing_api_key', 'The app API key (SHOPIFY_API_KEY) is missing or empty')
-    if (appTokenMode !== 'primary' && !present(apiSecretKey)) {
-      this.fail(shop, 'missing_api_secret', 'The app API secret (SHOPIFY_API_SECRET) is missing or empty')
-    }
-    const registry = options.registry(env)
-    if (!registry?.kv) this.fail(shop, 'missing_registry', 'options.registry(env) returned no KV namespace')
+    const now = () => this.now()
+    const fail = (code: string, message: string) => Effect.fail(new ConfigurationError({ shop, code, message }))
+    const reportAppTokenKey = (reason: string) => Effect.sync(() => this.reportAppTokenKey(shop, reason))
+    const allowMyshopifyIo = options.allowMyshopifyIo === true
 
-    let keyring: CoreDeps['keyring']
-    try {
-      keyring = await createKeyring(keys as string)
-    } catch (error) {
-      // Keyring messages name the bad entry by position and never contain key material.
-      if (error instanceof KeyringError) this.fail(shop, 'keyring', error.message)
-      throw error
-    }
-    const now = this.now.bind(this)
-    const http = { apiKey, fetch: options.fetch, now, allowMyshopifyIo: options.allowMyshopifyIo === true }
-    const tokens: TokenClient = present(apiSecretKey)
-      ? createTokenClient({ ...http, apiSecretKey })
-      : unavailableTokenClient()
-    const credFp = present(apiSecretKey)
-      ? await credentialFingerprint(apiKey, apiSecretKey)
-      : await credentialFingerprint(apiKey, `app-token:${appTokenMode}`)
-    let appTokens: CoreDeps['appTokens']
-    try {
-      const appTokenKey = options.appTokenKey?.(env)
-      if (appTokenKey !== undefined) {
-        appTokens = createAppTokenClient({ ...http, signer: await createAssertionSigner(apiKey, appTokenKey) })
+    const core = Effect.gen(function* () {
+      const apiKey = options.apiKey ? options.apiKey(env) : envString(env, 'SHOPIFY_API_KEY')
+      const apiSecretKey = options.apiSecretKey ? options.apiSecretKey(env) : envString(env, 'SHOPIFY_API_SECRET')
+      const keys = options.encryptionKeys
+        ? options.encryptionKeys(env)
+        : envString(env, 'SHOPIFY_SESSION_ENCRYPTION_KEYS')
+      const appTokenMode = resolveAppTokenMode(options.appTokenMode, env)
+      if (!present(apiKey)) {
+        return yield* fail('missing_api_key', 'The app API key (SHOPIFY_API_KEY) is missing or empty')
       }
-    } catch (error) {
-      // Fallback mode: a broken key turns the fallback off but must not take the chain down. Primary mode fails hard.
-      const reason = error instanceof AppTokenKeyError ? error.message : `appTokenKey(env) threw ${errorName(error)}`
-      if (appTokenMode === 'primary') this.fail(shop, 'app_token_key', reason)
-      this.reportAppTokenKey(shop, reason)
-    }
-    if (appTokenMode === 'primary' && !appTokens) {
-      this.fail(
-        shop,
-        'missing_app_token_key',
-        'appTokenMode is primary but appTokenKey is missing or could not be loaded',
+      if (appTokenMode !== 'primary' && !present(apiSecretKey)) {
+        return yield* fail('missing_api_secret', 'The app API secret (SHOPIFY_API_SECRET) is missing or empty')
+      }
+      const registry = options.registry(env)
+      if (!Predicate.hasProperty(registry, 'kv') || !registry.kv) {
+        return yield* fail('missing_registry', 'options.registry(env) returned no KV namespace')
+      }
+      // Keyring messages name the bad entry by position and never contain key material.
+      const keyring = yield* keyringFor(keys).pipe(
+        Effect.mapError((error) => new ConfigurationError({ shop, code: 'keyring', message: error.message })),
       )
-    }
+      const tokens = present(apiSecretKey)
+        ? yield* tokenEndpoint({ apiKey, apiSecretKey, allowMyshopifyIo })
+        : unavailableTokens
+      const credFp = yield* credentialFingerprint(
+        apiKey,
+        present(apiSecretKey) ? apiSecretKey : `app-token:${appTokenMode}`,
+      )
 
-    // The object is named after its shop; a record for another shop means it was addressed wrongly once already.
-    const existing = await ctx.storage.get<ShopRecord>(RECORD_KEY)
-    if (existing && existing.shop !== shop) {
-      this.fail(shop, 'shop_mismatch', 'The stored record belongs to another shop')
-    }
+      // Fallback mode: a broken key turns the fallback off but must not take the chain down. Primary mode fails hard.
+      const appTokens = yield* Effect.try({
+        try: () => options.appTokenKey?.(env),
+        catch: (error) => `appTokenKey(env) threw ${errorName(error)}`,
+      }).pipe(
+        Effect.flatMap((key) =>
+          key === undefined
+            ? Effect.undefined
+            : assertionSigner(apiKey, key).pipe(
+                Effect.mapError((error) => error.message),
+                Effect.flatMap((signer) => appTokenEndpoint({ apiKey, signer, allowMyshopifyIo })),
+              ),
+        ),
+        Effect.catch((error) =>
+          appTokenMode === 'primary'
+            ? fail('app_token_key', error)
+            : reportAppTokenKey(error).pipe(Effect.as(undefined)),
+        ),
+      )
+      if (appTokenMode === 'primary' && !appTokens) {
+        return yield* fail(
+          'missing_app_token_key',
+          'appTokenMode is primary but appTokenKey is missing or could not be loaded',
+        )
+      }
 
-    const storage = ctx.storage
-    const store: RecordStore = {
-      get: () => storage.get<ShopRecord>(RECORD_KEY),
-      put: (record) => storage.put(RECORD_KEY, record),
-      async deleteAll() {
-        await storage.deleteAll()
-        // Before compatibility date 2026-02-24 deleteAll() leaves the alarm in place.
-        await storage.deleteAlarm()
-      },
-    }
-    const alarm: AlarmControl = {
-      get: () => storage.getAlarm(),
-      set: (at) => storage.setAlarm(at),
-      delete: () => storage.deleteAlarm(),
-      readErrors: () => storage.get<AlarmErrors>(ALARM_ERROR_KEY),
-      writeErrors: async (errors) => {
-        if (errors) await storage.put(ALARM_ERROR_KEY, errors)
-        else await storage.delete(ALARM_ERROR_KEY)
-      },
-    }
-    const strictSigningKid =
-      typeof options.strictSigningKid === 'function'
-        ? options.strictSigningKid(env) === true
-        : options.strictSigningKid === true
-    const deps: CoreDeps = {
-      shop,
-      store,
-      alarm,
-      tokens,
-      appTokens,
-      appTokenMode,
-      strictSigningKid,
-      keyring,
-      credFp,
-      registry: { kv: registry.kv, prefix: registry.prefix ?? DEFAULT_REGISTRY_PREFIX },
-      // A getter, so switching the import off takes effect without a new instance.
-      get legacyKv() {
-        return options.legacyKv?.(env) ?? undefined
-      },
-      migrateLegacy: () => options.migrateLegacy?.(env) === true,
-      legacyCutoff: options.legacyCutoff ?? DEFAULT_LEGACY_CUTOFF,
-      now,
-      waitUntil: (promise) => ctx.waitUntil(promise),
-      report: (error) => this.options.report?.(error, error.context),
-    }
-    return new ShopSessions(deps)
+      // The object is named after its shop; a record for another shop means it was addressed wrongly once already.
+      const existing = yield* Effect.promise(() => ctx.storage.get(RECORD_KEY))
+      if (Predicate.hasProperty(existing, 'shop') && existing.shop !== shop) {
+        return yield* fail('shop_mismatch', 'The stored record belongs to another shop')
+      }
+      // Critical sections run on the synchronous KV API, which only SQLite-backed objects have.
+      const storage: StoragePort = ctx.storage
+      if (!isSqliteBacked(storage)) {
+        return yield* fail('kv_storage', 'The class must be SQLite-backed (new_sqlite_classes in its migration)')
+      }
+
+      const config = ShopConfig.of({
+        shop,
+        credFp,
+        appTokenMode,
+        strictSigningKid:
+          typeof options.strictSigningKid === 'function'
+            ? options.strictSigningKid(env) === true
+            : options.strictSigningKid === true,
+        legacyCutoff: options.legacyCutoff ?? DEFAULT_LEGACY_CUTOFF,
+        migrateLegacy: () => options.migrateLegacy?.(env) === true,
+        callerWaitMs: CALLER_WAIT,
+        mintRetryDelaysMs: MINT_RETRY_BACKOFF_MS,
+      })
+      const platform = Layer.mergeAll(
+        Layer.succeed(ShopConfig, config),
+        RecordStore.layer(storage),
+        Layer.succeed(Keyring, keyring),
+        Layer.succeed(Tokens, guardTokens(tokens)),
+        appTokens ? Layer.succeed(AppTokens, guardAppTokens(appTokens)) : Layer.empty,
+        Registry.layer(shop, { kv: registry.kv, prefix: registry.prefix ?? DEFAULT_REGISTRY_PREFIX }),
+        // Read on every use, so switching the import off takes effect without a new instance.
+        LegacyStore.layer(shop, () => options.legacyKv?.(env) ?? undefined),
+        Reporter.layer(shop, (error) => options.report?.(error, error.context)),
+        Background.layer((promise) => ctx.waitUntil(promise)),
+        Digest.layerWebCrypto,
+      )
+      return ShopSessions.layer.pipe(
+        Layer.provide(Instance.layer),
+        Layer.provide(platform),
+        Layer.provide(hostRuntime(now)),
+      )
+    })
+    return Layer.unwrap(core).pipe(
+      Layer.provide(Layer.mergeAll(CryptoLive, tokenTransport(options.fetch), hostClock(now))),
+    )
   }
 
   private now(): number {
@@ -368,18 +403,15 @@ class Shell<Env> {
       code: 'app_token_key',
     })
     const now = this.now()
-    if (now - appTokenKeyReportedAt < HOUR) return log(error)
+    if (now - appTokenKeyReportedAt < HOUR) {
+      return log(error)
+    }
     appTokenKeyReportedAt = now
     this.emit(error)
   }
 
   private shopOptions() {
     return { allowMyshopifyIo: this.options.allowMyshopifyIo === true }
-  }
-
-  /** Throws a configuration error. RPC calls report it once per instance, alarms at most hourly (see rpcCore, alarm). */
-  private fail(shop: string, code: string, message: string): never {
-    throw new ShopSessionError(`ShopSessions: ${message}`, { shop, op: 'config', kind: 'configuration', code })
   }
 
   private emit(error: ShopSessionError): void {
@@ -393,9 +425,23 @@ class Shell<Env> {
 }
 
 function log(error: ShopSessionError): void {
-  console.error(
-    JSON.stringify({ source: '@optizio/shopify-session-storage-do', message: error.message, ...error.context }),
-  )
+  logLine(error.message, error.context)
+}
+
+/**
+ * A key-value-backed object has the types but not the synchronous API at runtime: workerd still hands out
+ * `storage.kv`, and its methods throw. So the check makes one harmless synchronous read.
+ */
+function isSqliteBacked(storage: StoragePort): boolean {
+  try {
+    if (!Predicate.hasProperty(storage, 'transactionSync')) {
+      return false
+    }
+    storage.kv.get(ALARM_ERROR_KEY)
+    return true
+  } catch {
+    return false
+  }
 }
 
 function isConfigurationError(error: unknown): error is ShopSessionError {
@@ -403,33 +449,40 @@ function isConfigurationError(error: unknown): error is ShopSessionError {
 }
 
 function envString(env: unknown, name: string): string | undefined {
-  const value = typeof env === 'object' && env !== null ? (env as Record<string, unknown>)[name] : undefined
-  return typeof value === 'string' ? value : undefined
+  return Predicate.hasProperty(env, name) && Predicate.isString(env[name]) ? env[name] : undefined
 }
 
 function present(value: unknown): value is string {
   return typeof value === 'string' && value.trim() !== ''
 }
 
-function errorName(error: unknown): string {
-  return error instanceof Error ? error.name : typeof error
-}
-
-function resolveAppTokenMode(
-  value: AppTokenMode | ((env: never) => AppTokenMode | undefined) | undefined,
-  env: unknown,
+function resolveAppTokenMode<Env>(
+  value: AppTokenMode | ((env: Env) => AppTokenMode | undefined) | undefined,
+  env: Env,
 ): AppTokenMode {
-  const resolved = typeof value === 'function' ? value(env as never) : value
+  const resolved = typeof value === 'function' ? value(env) : value
   return resolved === 'primary' ? 'primary' : 'fallback'
 }
 
 /** Primary mode without a client secret: no refresh/migrate. */
-function unavailableTokenClient(): TokenClient {
-  const unavailable = async (): Promise<TokenCallResult> => ({
-    outcome: 'configuration',
-    sentAt: Date.now(),
-    ambiguous: false,
-    code: 'missing_api_secret',
+const unavailable = Effect.map(Clock.currentTimeMillis, (sentAt): TokenCallResult => ({
+  outcome: 'configuration',
+  sentAt,
+  ambiguous: false,
+  code: 'missing_api_secret',
+}))
+const unavailableTokens = Tokens.of({ refresh: () => unavailable, migrate: () => unavailable })
+
+const guardTokens = (tokens: Tokens['Service']) =>
+  Tokens.of({
+    refresh: (shop, token) => classified(tokens.refresh(shop, token)),
+    migrate: (shop, token) => classified(tokens.migrate(shop, token)),
   })
-  return { refresh: unavailable, migrate: unavailable }
+
+const guardAppTokens = (appTokens: AppTokens['Service']) =>
+  AppTokens.of({ kid: appTokens.kid, mint: (shop) => classified(appTokens.mint(shop)) })
+
+/** A configuration error as the RPC caller and `report` see it. */
+function configurationError({ shop, code, message }: ConfigurationError): ShopSessionError {
+  return new ShopSessionError(`ShopSessions: ${message}`, { shop, op: 'config', kind: 'configuration', code })
 }

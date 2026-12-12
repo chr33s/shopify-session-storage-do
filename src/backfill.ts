@@ -1,4 +1,7 @@
-import { callShop } from './adapter.js'
+import { Clock, Effect, Predicate } from 'effect'
+
+import { callShopEffect } from './adapter.js'
+import { kvDelete, kvGetJson, kvList, kvPut, positiveInteger, runFleet } from './fleet/effect.js'
 import { offlineId, shopFromOfflineId } from './shop.js'
 import { DEFAULT_LOCATION_HINT, LEGACY_OFFLINE_PREFIX } from './types.js'
 import type { KVNamespaceLike, ShopSessionsNamespace } from './types.js'
@@ -45,70 +48,83 @@ type PassState = { cursor?: string; startedFresh: boolean; sawKeys: boolean }
  * trigger). Each import deletes the shop's KV keys unless the shop is still on a live legacy token, so the
  * remaining `offline_` keys are the work left.
  */
-export async function migrateLegacySessions(
-  options: MigrateLegacySessionsOptions,
-): Promise<MigrateLegacySessionsResult> {
+export function migrateLegacySessions(options: MigrateLegacySessionsOptions): Promise<MigrateLegacySessionsResult> {
+  return runFleet(migrate(options), options?.now)
+}
+
+const migrate = Effect.fnUntraced(function* (options: MigrateLegacySessionsOptions) {
   const { kv, namespace } = options
-  if (!kv || !namespace) throw new TypeError('migrateLegacySessions: options.kv and options.namespace are required')
+  if (!kv || !namespace) {
+    return yield* Effect.die(new TypeError('migrateLegacySessions: options.kv and options.namespace are required'))
+  }
   const locationHint = options.locationHint ?? DEFAULT_LOCATION_HINT
   const cursorKey = options.cursorKey ?? DEFAULT_BACKFILL_CURSOR_KEY
-  const maxShops = positiveInteger(options.maxShops, 200, 'maxShops')
-  const concurrency = positiveInteger(options.concurrency, 4, 'concurrency')
+  const maxShops = yield* positiveInteger(options.maxShops, 200, 'migrateLegacySessions: maxShops')
+  const concurrency = yield* positiveInteger(options.concurrency, 4, 'migrateLegacySessions: concurrency')
   const budgetMs = options.budgetMs ?? 300_000
   if (typeof budgetMs !== 'number' || !(budgetMs >= 0)) {
-    throw new TypeError('migrateLegacySessions: budgetMs must be a non-negative number')
+    return yield* Effect.die(new TypeError('migrateLegacySessions: budgetMs must be a non-negative number'))
   }
-  const now = options.now ?? Date.now
   const shopOptions = { allowMyshopifyIo: options.allowMyshopifyIo === true }
 
-  const start = now()
-  const outcomes: Record<string, number> = { imported: 0, already_present: 0, none: 0, invalid: 0, error: 0 }
+  const start = yield* Clock.currentTimeMillis
+  const outcomes: MigrateLegacySessionsResult['outcomes'] = {
+    imported: 0,
+    already_present: 0,
+    none: 0,
+    invalid: 0,
+    error: 0,
+  }
   const count = (outcome: string) => {
     outcomes[outcome] = (outcomes[outcome] ?? 0) + 1
   }
 
-  const migrateKey = async (name: string): Promise<void> => {
-    try {
+  /** Never fails: an unroutable key is deleted and counted `invalid`, anything that fails counts as `error`. */
+  const migrateKey = (name: string) =>
+    Effect.gen(function* () {
       const shop = shopFromOfflineId(name, shopOptions)
       // Objects read `offline_<canonical shop>` only, so nothing could ever import a non-canonical key either.
       if (!shop || offlineId(shop) !== name) {
-        await kv.delete(name)
+        yield* kvDelete(kv, name)
         count('invalid')
         return
       }
-      const { status } = await callShop(namespace, shop, locationHint, (stub) => stub.importLegacy({ shop }))
+      const { status } = yield* callShopEffect(namespace, shop, locationHint, (stub) => stub.importLegacy({ shop }))
       count(status)
-    } catch {
-      count('error')
-    }
-  }
+    }).pipe(Effect.catchCause(() => Effect.sync(() => count('error'))))
 
-  let state = await loadPassState(kv, cursorKey)
+  const state = yield* loadPassState(kv, cursorKey)
   let attempted = 0
   let pages = 0
   let done = false
   while (attempted < maxShops) {
-    if (pages > 0 && now() - start >= budgetMs) break
-    const page = await kv.list({
+    if (pages > 0 && (yield* Clock.currentTimeMillis) - start >= budgetMs) {
+      break
+    }
+    const page = yield* kvList(kv, {
       prefix: LEGACY_OFFLINE_PREFIX,
       limit: Math.min(KV_LIST_LIMIT, maxShops - attempted),
-      ...(state.cursor !== undefined && { cursor: state.cursor }),
+      cursor: state.cursor,
     })
     pages++
     const names = page.keys.map((key) => key.name)
-    if (names.length > 0) state = { ...state, sawKeys: true }
-    await forEachLimited(names, concurrency, migrateKey)
+    if (names.length > 0) {
+      state.sawKeys = true
+    }
+    yield* Effect.forEach(names, migrateKey, { concurrency, discard: true })
     attempted += names.length
 
     if (page.list_complete) {
       // Shops still on a legacy token stay listed, so with migration off this waits for migration.
       done = state.startedFresh && !state.sawKeys
-      await kv.delete(cursorKey)
+      yield* kvDelete(kv, cursorKey)
       break
     }
-    if (!page.cursor) throw new Error('migrateLegacySessions: KV list returned no cursor for an incomplete listing')
-    state = { ...state, cursor: page.cursor }
-    await kv.put(cursorKey, JSON.stringify(state))
+    if (!page.cursor) {
+      return yield* Effect.die(new Error('migrateLegacySessions: KV list returned no cursor for an incomplete listing'))
+    }
+    state.cursor = page.cursor
+    yield* kvPut(kv, cursorKey, JSON.stringify(state))
   }
 
   // The statuses that mean a shop's session could not be imported; `none` (nothing usable) is an ordinary answer.
@@ -117,45 +133,29 @@ export async function migrateLegacySessions(
     const error = new Error(
       `migrateLegacySessions: ${failed} of ${attempted} shops were not imported (invalid or error)`,
     )
-    if (options.report) options.report(error)
-    else console.error(error.message)
-  }
-
-  return { attempted, outcomes, done }
-}
-
-async function loadPassState(kv: KVNamespaceLike, key: string): Promise<PassState> {
-  let stored: unknown
-  try {
-    stored = await kv.get(key, 'json')
-  } catch {
-    // Unreadable cursor: starting a fresh pass only repeats idempotent imports.
-    stored = undefined
-  }
-  if (typeof stored === 'object' && stored !== null) {
-    const { cursor, startedFresh, sawKeys } = stored as Record<string, unknown>
-    if (typeof cursor === 'string' && cursor !== '') {
-      // Unless the state proves this pass began at the start and saw nothing, it can't vouch for an empty keyspace.
-      return { cursor, startedFresh: startedFresh === true, sawKeys: sawKeys !== false }
+    if (options.report) {
+      options.report(error)
+    } else {
+      yield* Effect.logError(error.message)
     }
   }
-  return { startedFresh: true, sawKeys: false }
-}
 
-async function forEachLimited<T>(items: T[], limit: number, run: (item: T) => Promise<void>): Promise<void> {
-  let next = 0
-  const worker = async () => {
-    while (next < items.length) {
-      const item = items[next++] as T
-      await run(item)
-    }
-  }
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
-}
+  return { attempted, outcomes, done } satisfies MigrateLegacySessionsResult
+})
 
-function positiveInteger(value: number | undefined, fallback: number, name: string): number {
-  if (value === undefined) return fallback
-  if (!Number.isInteger(value) || value < 1)
-    throw new TypeError(`migrateLegacySessions: ${name} must be a positive integer`)
-  return value
-}
+/** The pass in progress, or a fresh one. An unreadable cursor starts a fresh pass: that only repeats idempotent imports. */
+const loadPassState = (kv: KVNamespaceLike, key: string): Effect.Effect<PassState> =>
+  kvGetJson(kv, key).pipe(
+    Effect.orElseSucceed(() => undefined),
+    Effect.map((stored): PassState => {
+      if (Predicate.isObject(stored) && Predicate.isString(stored['cursor']) && stored['cursor'] !== '') {
+        // Unless the state proves this pass began at the start and saw nothing, it can't vouch for an empty keyspace.
+        return {
+          cursor: stored['cursor'],
+          startedFresh: stored['startedFresh'] === true,
+          sawKeys: stored['sawKeys'] !== false,
+        }
+      }
+      return { startedFresh: true, sawKeys: false }
+    }),
+  )

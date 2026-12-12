@@ -1,4 +1,4 @@
-# @optizio/shopify-session-storage-do
+# @chr33s/shopify-session-storage-do
 
 Shopify session storage for Cloudflare Workers that keeps each shop's offline
 session in its own Durable Object. The object is the only thing that refreshes
@@ -7,7 +7,7 @@ makes on its own, and it never hands the refresh token out, so Shopify's
 rotation rules hold per shop. It is a drop-in `sessionStorage` for
 `@shopify/shopify-app-react-router` 3.x; the library is used unchanged.
 
-**Shared as is.** Optizio's Shopify apps run this code in production. We develop
+**Shared as is.** Chris's Shopify apps run this code in production. We develop
 it in a private repository and share it here for anyone it helps; see
 [Status](#status).
 
@@ -68,11 +68,11 @@ Report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
 ## Installation
 
 ```bash
-pnpm add @optizio/shopify-session-storage-do
+npm install @chr33s/shopify-session-storage-do
 ```
 
-That installs 0.2.1, the last version on npm, whose source is the `src` folder
-here.
+0.3.0 is the first version under this name; 0.2.1 and earlier were published as
+`@optizio/shopify-session-storage-do`.
 
 Requirements:
 
@@ -90,7 +90,13 @@ Requirements:
   than errors, so it doesn't rely on newer runtime behaviour. It is tested at
   `2024-09-23` and a current date (RPC needs `2024-04-03` or later).
 
-There are no runtime dependencies. The package has three entry points. `.`
+- **A SQLite-backed Durable Object class** (`new_sqlite_classes`, as below).
+  Critical sections run on the synchronous storage API; a key-value-backed
+  class fails every call with a `kv_storage` configuration error.
+
+The one runtime dependency is [`effect`](https://effect.website), pinned
+exactly; the API stays Promise-based. It adds about 400 KB (minified) to the
+Worker that bundles the Durable Object. The package has three entry points. `.`
 (the storage adapter, the backfill, `validateKeyring` and types) never imports
 `cloudflare:workers`, so `shopify.server.ts` and Node tests can load it.
 `./durable-object` holds the Durable Object, and `./workflow` holds the optional
@@ -99,48 +105,51 @@ imports them.
 
 ## Usage
 
-### `wrangler.toml`
+### `cloudflare.config.ts`
 
-`durable_objects`, `vars` and `secrets` are not inherited by `[env.*]` blocks,
-so the binding and the required secrets go at the top level (local dev) and in
-every environment. `migrations` and `triggers` are inherited, which is why the
-trigger lives only in env blocks. Keeping the switches out of the top
-level also means local dev never imports or migrates.
+Environments are [modes](https://developers.cloudflare.com/cf/projects/#modes):
+`cf deploy --mode preview` evaluates the config for `preview`, and builds
+default to `production`. Only deployed modes get the switches and the
+trigger, so local dev (`development`) and tests (`test`) never import or
+migrate. Each deployed environment is its own Worker, so its secrets are set
+on that Worker's name.
 
-```toml
-compatibility_date = "2024-09-23"
-compatibility_flags = ["nodejs_compat"]
+```ts
+import { bindings, defineConfig, exports, triggers } from 'cf/config'
 
-[[durable_objects.bindings]]
-name = "SHOP_SESSIONS"
-class_name = "ShopSessions"
-
-[[migrations]]
-tag = "v1" # the next free tag if the Worker already has migrations
-new_sqlite_classes = ["ShopSessions"]
-
-[secrets]
-required = ["SHOPIFY_API_SECRET", "SHOPIFY_SESSION_ENCRYPTION_KEYS"]
-
-# Repeat everything below for [env.preview].
-[[env.production.durable_objects.bindings]]
-name = "SHOP_SESSIONS"
-class_name = "ShopSessions"
-
-[env.production.secrets]
-required = ["SHOPIFY_API_SECRET", "SHOPIFY_SESSION_ENCRYPTION_KEYS"]
-
-[env.production.vars]
-SHOP_SESSIONS_LEGACY_IMPORT = "on" # only while migrating from KVSessionStorage
-SHOP_SESSIONS_MIGRATE = "off"
-
-[env.production.triggers]
-crons = ["*/5 * * * *"] # rollover requests (keep it), and the legacy backfill until it reports done
+export default defineConfig(({ mode }) => {
+  const deployed = mode === 'production' || mode === 'preview'
+  const name = mode === 'preview' ? 'my-app-preview' : 'my-app'
+  return {
+    worker: {
+      name,
+      compatibilityDate: '2024-09-23',
+      compatibilityFlags: ['nodejs_compat'],
+      entrypoint: './workers/app.ts',
+      env: {
+        SHOP_SESSIONS: bindings.durableObject({ worker: name, exportName: 'ShopSessions' }),
+        SESSION: bindings.kv({ id: '<SESSION namespace id>' }),
+        SHOPIFY_API_SECRET: bindings.secret(),
+        SHOPIFY_SESSION_ENCRYPTION_KEYS: bindings.secret(),
+        ...(deployed && {
+          SHOP_SESSIONS_LEGACY_IMPORT: bindings.text('on'), // only while migrating from KVSessionStorage
+          SHOP_SESSIONS_MIGRATE: bindings.text('off'),
+        }),
+      },
+      exports: { ShopSessions: exports.durableObject({ storage: 'sqlite' }) },
+      // Rollover requests (keep it), and the legacy backfill until it reports done.
+      triggers: deployed ? [triggers.scheduled({ schedule: '*/5 * * * *' })] : [],
+    },
+  }
+})
 ```
 
-The `class_name` and the migration tag are permanent (renaming needs
-`renamed_classes`). `ShopSessions` is your export, so the package can't rename
-it under you.
+The export name is permanent: renaming the class needs an
+`exports.durableObject({ state: 'renamed', renamedTo })` entry for the old
+name. `ShopSessions` is your export, so the package can't rename it under you.
+
+**Still on a Wrangler config?** `npx cf migrate` converts it: each `[env.*]`
+block becomes a mode, and the `migrations` become `exports` entries.
 
 `SESSION` is the KV namespace the app's `KVSessionStorage` used; the registry markers
 and rollover requests live there too. **Not migrating from
@@ -151,8 +160,8 @@ and rollover requests live there too. **Not migrating from
 ### Worker entry
 
 ```ts
-import { migrateLegacySessions, rolloverShops } from '@optizio/shopify-session-storage-do'
-import { createShopSessionsDurableObject } from '@optizio/shopify-session-storage-do/durable-object'
+import { migrateLegacySessions, rolloverShops } from '@chr33s/shopify-session-storage-do'
+import { createShopSessionsDurableObject } from '@chr33s/shopify-session-storage-do/durable-object'
 
 export const ShopSessions = createShopSessionsDurableObject<Env>({
   registry: (env) => ({ kv: env.SESSION }),
@@ -208,7 +217,7 @@ Sentry mock.
 ### `shopify.server.ts`
 
 ```ts
-import { DurableObjectSessionStorage } from '@optizio/shopify-session-storage-do'
+import { DurableObjectSessionStorage } from '@chr33s/shopify-session-storage-do'
 
 const shopify = shopifyApp({
   // ...
@@ -278,7 +287,7 @@ chain can't produce one. It is used the same way, including
   401 handling already writes the session back through `storeSession`.
 - **Write back the session object you loaded, not a copy.** Each issued session
   carries a non-enumerable tag under
-  `Symbol.for('@optizio/shopify-session-storage-do')` holding the token's
+  `Symbol.for('@chr33s/shopify-session-storage-do')` holding the token's
   fingerprint. It lets the object tell a write-back (a scope update, a 401) from
   a new exchange, and nothing persists it.
 
@@ -320,7 +329,8 @@ Setup:
 openssl ecparam -name prime256v1 -genkey -noout | openssl pkcs8 -topk8 -nocrypt -out app-token-key.pem
 # The public JWK to add in the Dev Dashboard (Settings > Credentials > Public keys).
 node -e "const k=require('crypto').createPublicKey(require('fs').readFileSync('app-token-key.pem')).export({format:'jwk'});console.log(JSON.stringify({...k,kid:'app-key-1',alg:'ES256',use:'sig'}))"
-wrangler secret put SHOPIFY_APP_TOKEN_KEY < app-token-key.pem   # per env; escrow it like the keyring
+# Per deployed Worker; escrow it like the keyring.
+npx cf workers secrets update SHOPIFY_APP_TOKEN_KEY --worker my-app --type secret_text < app-token-key.pem
 ```
 
 ```ts
@@ -495,12 +505,12 @@ Returns `{ status, attempted, outcomes, pass? }`. `status` is `idle`,
 ### Encryption keys
 
 Generate a key with `openssl rand -base64 32`. **Escrow it in a password
-manager before `wrangler secret put`**: Cloudflare secrets are write-only, and
+manager before setting it**: Cloudflare secrets are write-only, and
 without the key every record is unreadable until each merchant opens the app.
-Set it per environment:
+Set it on each deployed Worker (the value is read from stdin, or prompted for):
 
 ```bash
-pnpm exec wrangler secret put SHOPIFY_SESSION_ENCRYPTION_KEYS --env production
+npx cf workers secrets update SHOPIFY_SESSION_ENCRYPTION_KEYS --worker my-app --type secret_text
 ```
 
 `validateKeyring(value)` returns `{ ok: true, count }` or `{ ok: false, error }`
@@ -510,8 +520,9 @@ material.
 ### Rotating keys
 
 1. Generate and escrow a new key.
-2. Put `new,old` in **one** secret update. Each `wrangler secret put` deploys at
-   once, which is why the keyring is a single secret.
+2. Put `new,old` in **one** secret update. Each `cf workers secrets update`
+   creates and deploys a new version at once, which is why the keyring is a
+   single secret.
 3. New writes seal under the new key; existing values keep their key id and
    stay readable. Records are resealed as tokens are rewritten: live shops at
    least every 30 days through the keepalive, quarantines are wiped within 90.
@@ -549,7 +560,7 @@ the library (the next admin request exchanges and replaces it) and
 6. Let the backfill run until it reports `done: true`. With migration off,
    legacy shops stay listed, so `done` waits for step 5.
 7. Confirm no keys are left:
-   `pnpm exec wrangler kv key list --binding SESSION --prefix offline_ --env production --remote`.
+   `npx cf kv keys list --namespace-id <SESSION namespace id> --prefix offline_`.
 8. Remove the backfill from `scheduled`, the `legacyKv` option and both vars.
    Keep the trigger for rollovers.
 
@@ -571,9 +582,9 @@ Start a pass by writing a request; the next scheduled run picks it up (the
 trigger's interval is the wait):
 
 ```bash
-pnpm exec wrangler kv key put --binding SESSION --env production --remote \
-  shop-sessions:rollover '{"obtainedBefore":"2026-10-27T10:00:00Z","stopAfter":10}'
-pnpm exec wrangler kv key get --binding SESSION --env production --remote shop-sessions:rollover-state
+npx cf kv keys put shop-sessions:rollover --namespace-id <SESSION namespace id> \
+  --body '{"obtainedBefore":"2026-10-27T10:00:00Z","stopAfter":10}'
+npx cf kv keys get shop-sessions:rollover-state --namespace-id <SESSION namespace id> --text
 ```
 
 | Request field    | Meaning                                                                                   |
@@ -632,7 +643,7 @@ output or event carries one. The design is in `spec.secret-rotation.md`.
 
 ```ts
 // Worker entry
-import { createRotateSecretsWorkflow } from '@optizio/shopify-session-storage-do/workflow'
+import { createRotateSecretsWorkflow } from '@chr33s/shopify-session-storage-do/workflow'
 
 export const RotateSecrets = createRotateSecretsWorkflow<Env>({
   registry: (env) => ({ kv: env.SESSION }), // the Durable Object's registry
@@ -641,10 +652,16 @@ export const RotateSecrets = createRotateSecretsWorkflow<Env>({
 })
 ```
 
-```toml
-# Workflow names are global per account, and bindings aren't inherited: one per environment.
-[env.production]
-workflows = [{ name = "rotate-secrets-production", binding = "ROTATE_SECRETS", class_name = "RotateSecrets" }]
+In `cloudflare.config.ts`, add the binding and the export in each deployed mode.
+Workflow names are global per account, so each environment needs its own:
+
+```ts
+// inside defineConfig(({ mode }) => …), deployed modes only
+const workflow = `rotate-secrets-${mode}`
+// worker.env:
+ROTATE_SECRETS: bindings.workflow({ name: workflow, worker: name, exportName: 'RotateSecrets' }),
+// worker.exports:
+RotateSecrets: exports.workflow({ name: workflow }),
 ```
 
 It needs Workers Paid. On the Free plan, a Workflow step gets 10 ms of CPU and an
@@ -655,12 +672,12 @@ Start a rotation with `env.ROTATE_SECRETS.create({ params: { kind, canaryShop } 
 and send each event from an authenticated operator route with
 `(await env.ROTATE_SECRETS.get(id)).sendEvent({ type, payload: {} })`. The
 canary must be a live, non-legacy shop (`describe` answers `state: 'ok'`).
-`wrangler workflows instances describe` shows each step's output, including the
-stragglers.
+`cf workflows instances get <id> --workflow-name <name>` shows each step's
+output, including the stragglers.
 
 **Keyring** (`kind: 'keyring'`):
 
-1. Generate and escrow the key, put `new,old` in one `wrangler secret put`,
+1. Generate and escrow the key, put `new,old` in one `cf workers secrets update`,
    then send `keyring-deployed`. The Workflow checks that the live kids are
    exactly the new one followed by the old ones, and that the canary reseals.
 2. After 90 days it describes every registry shop, rolls the live ones still on
@@ -677,9 +694,9 @@ stragglers.
    signs webhooks with the oldest unrevoked secret; the package doesn't
    verify them.
 2. Generate the new secret in the Dev Dashboard, then run **one**
-   `wrangler secret bulk` with `SHOPIFY_API_SECRET=new` and
-   `SHOPIFY_API_SECRET_PREVIOUS=old`. Two `secret put` commands would deploy
-   twice. Send `api-secret-deployed`. The Workflow checks that the live
+   `cf workers secrets bulk-edit --worker my-app --secrets '{"SHOPIFY_API_SECRET":{"type":"secret_text","text":"<new>"},"SHOPIFY_API_SECRET_PREVIOUS":{"type":"secret_text","text":"<old>"}}'`.
+   It writes both in one version and leaves the other secrets alone; two
+   `secrets update` commands would deploy twice. Send `api-secret-deployed`. The Workflow checks that the live
    credentials changed and that the canary refreshes with them.
 3. It waits 10 minutes, so that refreshes cut off by the deploy replay first,
    then runs a rollover pass per stage. After each stage `n` it waits for
@@ -741,7 +758,7 @@ alarm retries. Shop states (`402`, `423`, `404`) and configuration errors
 ### Logs and reports
 
 Every report is a structured `console.error` line
-(`source: '@optizio/shopify-session-storage-do'`, message, shop, op, kind, code,
+(`source: '@chr33s/shopify-session-storage-do'`, message, shop, op, kind, code,
 HTTP status, `x-request-id`, count) and a call to `report`. Reported: each new
 failure kind and code, a refresh rejected on an expiring pair, an unreadable
 record (once per instance), an exchange without a refresh token, a
@@ -761,8 +778,8 @@ that ships the whole list: imports delete the KV keys that raw token readers
 use.
 
 - [ ] `future.expiringOfflineAccessTokens: true`.
-- [ ] Bind `SHOP_SESSIONS` and require the keyring secret at the top level and
-      in every environment, with the next free migration tag.
+- [ ] Bind `SHOP_SESSIONS`, export it with SQLite storage and declare the
+      keyring secret in every mode of `cloudflare.config.ts`.
 - [ ] Every raw token read (jobs, queues, alarms, support tools) calls
       `loadOfflineSession` at the moment of use. Clean up only on `none`; back
       off otherwise.
@@ -799,20 +816,43 @@ use.
   and a circuit breaker for the backfill. None needs a change to stored data.
 - **No caching in the isolate.** Every load is an RPC to the shop's object.
 
-## Testing
+## Development
+
+Node 24 and npm 11. `.npmrc` sets `min-release-age=1`: npm installs only
+versions published at least a day earlier, so a compromised release has time
+to be pulled first. npm's `allowScripts` (in `package.json`) lets only esbuild
+and workerd run install scripts.
 
 ```bash
-pnpm install
-pnpm test           # Node suite; `pnpm test run` for a single pass
-pnpm test:workers   # workerd suite (@cloudflare/vitest-plugin), old and current compat dates
-pnpm test:all       # every suite, once
-pnpm typecheck
+npm install
+npm test               # Node suite, once; `npx vitest --project node` to watch
+npm run test:workers   # workerd suite (@cloudflare/vitest-plugin), old and current compat dates, once
+npm run test:all       # every suite, once
+npm run lint           # type-check + type-aware rules + Effect diagnostics (effect-tsgo oxlint)
+npm run format         # oxfmt
+npm run build          # TypeScript 7 via effect-tsgo
+npm run check:entry    # the built main entry loads in plain Node
 ```
 
-The workerd suite runs the Durable Object against a fake Shopify that applies
-its rotation rules: concurrent loads, racing exchanges, alarms, eviction
-mid-refresh and destroy races. CI also builds the package and checks that the
-main entry never reaches `cloudflare:workers`.
+One lint configuration (`oxlint.config.ts`: the Cloudflare preset, the
+`@effect/tsgo` presets, `@chr33s/effected-anti-slop` and the entry layering
+rule) covers `src`, `test` and `scripts`; a rule that doesn't apply is
+disabled on that line with its reason. Keep `effect`, `@effect/vitest`,
+`@effect/tsgo`, `typescript`, `oxlint` and `oxlint-tsgolint` pinned and update
+them together ([DESIGN.md §3.1](DESIGN.md)).
+
+## Testing
+
+Every suite uses `@effect/vitest`. The workerd suite runs the Durable Object
+against a fake Shopify that applies its rotation rules: concurrent loads,
+racing exchanges, alarms, eviction mid-refresh, destroy races, and records
+written by 0.2.x. Golden tests pin the stored bytes and the client assertion
+against the pre-Effect implementation. Property tests cover the decision
+rules, the token-response classification, the keyring and shop domains, and
+run the core against a model of Shopify's rotation rules under random
+sequences of events ([DESIGN.md §9](DESIGN.md)). `lint` type-checks every project and
+runs the layering rule that keeps the main entry off `cloudflare:*`; CI also
+loads the built main entry in plain Node to prove it.
 
 ## Status
 
@@ -823,7 +863,7 @@ license lets you. To report a vulnerability, follow [SECURITY.md](SECURITY.md).
 If you change a fork:
 
 - **[DESIGN.md](DESIGN.md) is the specification the code follows.** It is
-  formatted by hand; Prettier skips it. [CHANGELOG.md](CHANGELOG.md) lists what
+  formatted by hand; oxfmt skips it. [CHANGELOG.md](CHANGELOG.md) lists what
   changed in each release.
 - **Stored data must stay readable.** Existing records depend on the record
   version (`v: 1`), the encryption's associated data (`${shop}|${field}`), the
@@ -836,4 +876,4 @@ If you change a fork:
 
 ## License
 
-MIT © Optizio
+MIT © Chris

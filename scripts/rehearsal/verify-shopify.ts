@@ -2,7 +2,7 @@
 // Checks the Shopify facts the design rests on (DESIGN.md §2) and the rotation spec's open questions against a
 // real dev store, through this repo's token client, so its classifications are verified too.
 //
-//   pnpm rehearsal <phase>   # builds dist/ first; loads .env from the repo root
+//   npm run rehearsal -- <phase>   # builds dist/ first; loads .env from the repo root
 //
 // Imports dist/, not src/: src/ imports `.js` paths that only exist after a build. Needs Node ≥ 22.18.
 //
@@ -19,11 +19,13 @@
 
 import { createHmac, generateKeyPairSync, hash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { loadEnvFile } from 'node:process'
-import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
-import { createAssertionSigner, type AssertionSigner } from '../../dist/app-token.js'
+
+import { Option, Schema } from 'effect'
+import { createAssertionSigner } from '../../dist/app-token.js'
+import type { AssertionSigner } from '../../dist/app-token.js'
 import { canonicalShop } from '../../dist/shop.js'
 import { createAppTokenClient, createTokenClient } from '../../dist/token-client.js'
 import type { AppTokenClient, AppTokenKey, TokenCallResult } from '../../dist/types.js'
@@ -42,18 +44,80 @@ type State = {
   secretA?: string
   secretB?: string
   chains: Partial<Record<Role, Chain>>
-  results: Result[]
+  results: Array<Result>
   appToken?: { shop: string; tokens: { t1?: AppToken; t2?: AppToken } }
   preRevokeAppToken?: AppToken
   /** An authorize URL was printed; `baseline --callback` finishes the install. */
   pendingInstall?: { role: Role; shop: string; nonce: string }
 }
-type Json = Record<string, unknown>
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
+// The rehearsal's own state file and the parts of Shopify's bodies it reads, checked as they are read.
+const PairSchema = Schema.Struct({
+  accessToken: Schema.String,
+  refreshToken: Schema.optionalKey(Schema.String),
+  obtainedAt: Schema.Finite,
+})
+const ChainSchema = Schema.Struct({
+  shop: Schema.String,
+  pairs: Schema.Record(Schema.String, PairSchema),
+  legacy: Schema.optionalKey(PairSchema),
+  head: Schema.optionalKey(Schema.String),
+})
+const AppTokenSchema = Schema.Struct({
+  accessToken: Schema.String,
+  mintedAt: Schema.Finite,
+  expiresIn: Schema.Finite,
+  kid: Schema.String,
+})
+const RoleSchema = Schema.Literals(['a', 'b'])
+const StateSchema = Schema.Struct({
+  phase: Schema.optionalKey(Schema.String),
+  secretA: Schema.optionalKey(Schema.String),
+  secretB: Schema.optionalKey(Schema.String),
+  chains: Schema.Struct({ a: Schema.optionalKey(ChainSchema), b: Schema.optionalKey(ChainSchema) }),
+  results: Schema.mutable(
+    Schema.Array(
+      Schema.Struct({
+        id: Schema.String,
+        fact: Schema.String,
+        expected: Schema.optionalKey(Schema.String),
+        actual: Schema.optionalKey(Schema.String),
+        verdict: Schema.Literals(['pass', 'fail', 'observe', 'skip']),
+        at: Schema.optionalKey(Schema.String),
+      }),
+    ),
+  ),
+  appToken: Schema.optionalKey(
+    Schema.Struct({
+      shop: Schema.String,
+      tokens: Schema.Struct({ t1: Schema.optionalKey(AppTokenSchema), t2: Schema.optionalKey(AppTokenSchema) }),
+    }),
+  ),
+  preRevokeAppToken: Schema.optionalKey(AppTokenSchema),
+  pendingInstall: Schema.optionalKey(Schema.Struct({ role: RoleSchema, shop: Schema.String, nonce: Schema.String })),
+})
+const decodeState = Schema.decodeUnknownSync(Schema.fromJsonString(StateSchema))
+
+const field = Schema.optionalKey(Schema.Unknown)
+/** A Shopify JSON body: the members the rehearsal reads, each checked where it is used. */
+const Body = Schema.Struct({ access_token: field, refresh_token: field, error: field, errors: field, data: field })
+type Json = typeof Body.Type
+const decodeBody = Schema.decodeUnknownOption(Body)
+const decodeShopData = Schema.decodeUnknownOption(Schema.Struct({ shop: field }))
+const decodeInstallationData = Schema.decodeUnknownOption(
+  Schema.Struct({
+    currentAppInstallation: Schema.optionalKey(
+      Schema.Struct({ accessScopes: Schema.optionalKey(Schema.Array(Schema.Struct({ handle: Schema.String }))) }),
+    ),
+  }),
+)
+
+const ROOT = resolve(import.meta.dirname, '../..')
 const STATE_DIR = join(ROOT, '.rehearsal')
 const STATE_FILE = join(STATE_DIR, 'shopify-facts.json')
-if (existsSync(join(ROOT, '.env'))) loadEnvFile(join(ROOT, '.env'))
+if (existsSync(join(ROOT, '.env'))) {
+  loadEnvFile(join(ROOT, '.env'))
+}
 const API_VERSION = process.env.SHOPIFY_API_VERSION ?? '2026-10'
 // Shopify only allows https redirect URLs. Nothing has to listen there: the code is read from the address bar.
 const REDIRECT_URI = process.env.REHEARSAL_REDIRECT_URI ?? 'https://localhost/callback'
@@ -62,6 +126,7 @@ const HOUR = 3600
 const DAY = 86_400
 
 const PHASES = ['baseline', 'overlap', 'revoked', 'app-token', 'app-key-revoked', 'report'] as const
+const isPhase = Schema.is(Schema.Literals(PHASES))
 const USAGE = `usage: verify-shopify.ts <${PHASES.join('|')}> [--dev-store] [--callback <redirected URL>]`
 const args = (() => {
   try {
@@ -91,16 +156,24 @@ async function baseline(): Promise<void> {
   } else {
     state = load()
     const pending = state.pendingInstall
-    if (state.phase !== 'baseline' || !pending) die('no install is pending: run baseline --dev-store first')
-    if (fp(secretA) !== state.secretA) die('SHOPIFY_API_SECRET changed since baseline started')
+    if (state.phase !== 'baseline' || !pending) {
+      die('no install is pending: run baseline --dev-store first')
+    }
+    if (fp(secretA) !== state.secretA) {
+      die('SHOPIFY_API_SECRET changed since baseline started')
+    }
     const installed = await install(pending.shop, apiKey, secretA, pending.nonce, callbackUrl)
     delete state.pendingInstall
     save(state)
-    if (!(await baselineShop(state, pending.role, pending.shop, installed, apiKey, secretA))) return
+    if (!(await baselineShop(state, pending.role, pending.shop, installed, apiKey, secretA))) {
+      return
+    }
   }
 
   const next = shops().find(([role]) => !state.chains[role])
-  if (next) return authorize(state, apiKey, ...next)
+  if (next) {
+    return authorize(state, apiKey, ...next)
+  }
   state.phase = 'baseline-done'
   save(state)
   console.log('\nNext: in the Dev Dashboard, generate a new client secret (keep the old one active). In .env set')
@@ -176,7 +249,9 @@ async function baselineShop(
   }
   chain.pairs.p0 = p0
   save(state)
-  if (role !== 'a') return true // shop B only needs a chain under secret A
+  if (role !== 'a') {
+    return true
+  } // shop B only needs a chain under secret A
 
   const r1 = await client.refresh(shop, refreshOf(p0))
   expectSuccess(state, rid('F2'), 'refresh succeeds', r1)
@@ -244,8 +319,12 @@ async function overlap(): Promise<void> {
   const apiKey = env('SHOPIFY_API_KEY')
   const secretB = env('SHOPIFY_API_SECRET')
   const secretA = env('SHOPIFY_API_SECRET_PREVIOUS')
-  if (fp(secretA) !== state.secretA) die('SHOPIFY_API_SECRET_PREVIOUS is not the secret baseline ran with')
-  if (fp(secretB) === state.secretA) die('SHOPIFY_API_SECRET is still the old secret: put the new one in .env')
+  if (fp(secretA) !== state.secretA) {
+    die('SHOPIFY_API_SECRET_PREVIOUS is not the secret baseline ran with')
+  }
+  if (fp(secretB) === state.secretA) {
+    die('SHOPIFY_API_SECRET is still the old secret: put the new one in .env')
+  }
   state.secretB = fp(secretB)
   const oldClient = createTokenClient({ apiKey, apiSecretKey: secretA })
   const newClient = createTokenClient({ apiKey, apiSecretKey: secretB })
@@ -254,7 +333,9 @@ async function overlap(): Promise<void> {
   const head = a.pairs[a.head ?? ''] ?? die('baseline left no refresh-chain head: rerun baseline')
   const r3 = await oldClient.refresh(a.shop, refreshOf(head))
   expectSuccess(state, 'S1', 'during the overlap the old secret still refreshes', r3)
-  if (r3.outcome !== 'success') return save(state)
+  if (r3.outcome !== 'success') {
+    return save(state)
+  }
   const p3 = (a.pairs.p3 = pairOf(r3))
   record(state, 'S1a', 'its access token works', 'valid', await admin(a.shop, p3.accessToken))
 
@@ -262,7 +343,9 @@ async function overlap(): Promise<void> {
   const replay = await newClient.refresh(a.shop, refreshOf(head))
   const same = samePair(replay, p3)
   record(state, 'S2', 'replaying a presented refresh token with the new secret', 'same pair', same, 'observe')
-  if (replay.outcome === 'success' && same !== 'same pair') a.pairs.p3replay = pairOf(replay)
+  if (replay.outcome === 'success' && same !== 'same pair') {
+    a.pairs.p3replay = pairOf(replay)
+  }
   a.head = 'p3' // issued by a refresh sent with the old secret: the revoked phase tests whether it survives
 
   const b = state.chains.b
@@ -270,7 +353,9 @@ async function overlap(): Promise<void> {
   if (b && b0) {
     const rb = await newClient.refresh(b.shop, refreshOf(b0))
     expectSuccess(state, 'S3', 'shop B: the new secret refreshes during the overlap', rb)
-    if (rb.outcome === 'success') b.pairs.p1 = pairOf(rb)
+    if (rb.outcome === 'success') {
+      b.pairs.p1 = pairOf(rb)
+    }
   } else {
     skip(state, 'S3', 'refresh with the new secret pins the token (needs SHOPIFY_SHOP_B)')
   }
@@ -278,7 +363,9 @@ async function overlap(): Promise<void> {
   if (key) {
     const minted = await (await appClient(apiKey, key)).mint(a.shop)
     expectSuccess(state, 'A10', 'mint an app token before the secret is revoked', minted)
-    if (minted.outcome === 'success') state.preRevokeAppToken = tokenOf(minted, key.kid)
+    if (minted.outcome === 'success') {
+      state.preRevokeAppToken = tokenOf(minted, key.kid)
+    }
   } else {
     skip(state, 'A10', 'app tokens survive a secret revoke (needs SHOPIFY_APP_TOKEN_KEY)')
   }
@@ -286,7 +373,9 @@ async function overlap(): Promise<void> {
   save(state)
   console.log('\nNext: revoke the OLD secret in the Dev Dashboard, remove SHOPIFY_API_SECRET_PREVIOUS from .env')
   console.log('(or leave it: the revoked phase uses it only to confirm it is rejected), then run the revoked phase.')
-  if (state.preRevokeAppToken) console.log('Run it within the hour, before the app token minted now expires.')
+  if (state.preRevokeAppToken) {
+    console.log('Run it within the hour, before the app token minted now expires.')
+  }
 }
 
 async function revoked(): Promise<void> {
@@ -294,7 +383,9 @@ async function revoked(): Promise<void> {
   requirePhase(state, 'overlap-done')
   const apiKey = env('SHOPIFY_API_KEY')
   const secretB = env('SHOPIFY_API_SECRET')
-  if (fp(secretB) !== state.secretB) die('SHOPIFY_API_SECRET is not the new secret the overlap phase ran with')
+  if (fp(secretB) !== state.secretB) {
+    die('SHOPIFY_API_SECRET is not the new secret the overlap phase ran with')
+  }
   const newClient = createTokenClient({ apiKey, apiSecretKey: secretB })
   const a = chainOf(state, 'a')
   const p3 = a.pairs.p3 ?? die('overlap left no p3 pair: rerun overlap')
@@ -400,7 +491,9 @@ async function appTokenPhase(): Promise<void> {
 
   const m1 = await client1.mint(shop)
   expectSuccess(state, 'A1', 'mint with a client assertion and no client secret', m1)
-  if (m1.outcome !== 'success') return save(state)
+  if (m1.outcome !== 'success') {
+    return save(state)
+  }
   const t1 = (app.tokens.t1 = tokenOf(m1, key1.kid))
   record(state, 'A1a', 'the app token works on the Admin API', 'valid', await admin(shop, m1.accessToken))
   const life = m1.expiresIn
@@ -411,8 +504,9 @@ async function appTokenPhase(): Promise<void> {
     '≤ 1 h',
     life === undefined ? 'missing' : life <= HOUR ? '≤ 1 h' : `${(life / HOUR).toFixed(2)} h`,
   )
-  if (life !== undefined)
+  if (life !== undefined) {
     record(state, 'A2a', 'app-token lifetime (exact)', '', `${(life / 60).toFixed(1)} min`, 'observe')
+  }
 
   // Raw requests for what the client doesn't expose, and to replay one assertion (same jti).
   const assertion = await signer1.sign(shop, Date.now())
@@ -483,7 +577,9 @@ async function appKeyRevoked(): Promise<void> {
   const app = state.appToken
   const t1 = app?.tokens.t1
   const t2 = app?.tokens.t2
-  if (!app || !t1 || !t2) die('run app-token first, with the second key (SHOPIFY_APP_TOKEN_KEY_2) set')
+  if (!app || !t1 || !t2) {
+    die('run app-token first, with the second key (SHOPIFY_APP_TOKEN_KEY_2) set')
+  }
   const apiKey = env('SHOPIFY_API_KEY')
   const shared = t1.accessToken === t2.accessToken
   const mode: Mode = shared ? 'observe' : 'match'
@@ -526,10 +622,14 @@ async function report(): Promise<void> {
     console.log(`| ${icon[r.verdict]} | ${r.id} | ${r.fact} | ${r.expected ?? ''} | ${r.actual ?? ''} |`)
   }
   console.log('\nNot covered here (see README):')
-  for (const line of NOT_COVERED) console.log(`- ${line}`)
+  for (const line of NOT_COVERED) {
+    console.log(`- ${line}`)
+  }
   const failed = state.results.filter((r) => r.verdict === 'fail').length
   console.log(`\n${failed} failed. NOTE rows are answers to record in DESIGN.md §2, not pass/fail checks.`)
-  if (failed) process.exitCode = 1
+  if (failed) {
+    process.exitCode = 1
+  }
 }
 
 const NOT_COVERED = [
@@ -557,7 +657,7 @@ function authorize(state: State, apiKey: string, role: Role, shop: string): void
   console.log(`\n== ${role}: ${shop}`)
   console.log(`1. Open this URL and approve the install (${REDIRECT_URI} must be an allowed redirect URL):\n${url}\n`)
   console.log('2. The browser lands on an error page: copy the full URL from its address bar, and promptly run')
-  console.log("   pnpm rehearsal baseline --dev-store --callback '<that URL>'")
+  console.log("   npm run rehearsal -- baseline --dev-store --callback '<that URL>'")
 }
 
 async function install(
@@ -569,7 +669,9 @@ async function install(
 ): Promise<Pair> {
   const query = URL.canParse(callbackUrl) ? new URL(callbackUrl).searchParams : die('--callback is not a URL')
   const problem = callbackProblem(query, shop, nonce, secret)
-  if (problem) die(`callback rejected: ${problem}`)
+  if (problem) {
+    die(`callback rejected: ${problem}`)
+  }
 
   const res = await fetch(`https://${shop}/admin/oauth/access_token`, {
     method: 'POST',
@@ -578,15 +680,21 @@ async function install(
   })
   const json = await readJson(res)
   const accessToken = json.access_token
-  if (!res.ok || typeof accessToken !== 'string') die(`code exchange failed: HTTP ${res.status} ${oauthError(json)}`)
+  if (!res.ok || typeof accessToken !== 'string') {
+    die(`code exchange failed: HTTP ${res.status} ${oauthError(json)}`)
+  }
   const refreshToken = typeof json.refresh_token === 'string' ? json.refresh_token : undefined
   console.log(`installed: access ${fp(accessToken)}${refreshToken ? `, refresh ${fp(refreshToken)}` : ''}`)
   return { accessToken, refreshToken, obtainedAt: Date.now() }
 }
 
 function callbackProblem(query: URLSearchParams, shop: string, nonce: string, secret: string): string | undefined {
-  if (query.get('state') !== nonce) return 'state mismatch'
-  if (canonicalShop(query.get('shop') ?? '') !== shop) return 'shop mismatch'
+  if (query.get('state') !== nonce) {
+    return 'state mismatch'
+  }
+  if (canonicalShop(query.get('shop') ?? '') !== shop) {
+    return 'shop mismatch'
+  }
   const hmac = query.get('hmac') ?? ''
   // Shopify signs the remaining parameters sorted by key, form-encoded with spaces as %20 (as @shopify/shopify-api).
   const signed = new URLSearchParams(query)
@@ -594,19 +702,29 @@ function callbackProblem(query: URLSearchParams, shop: string, nonce: string, se
   signed.delete('signature')
   signed.sort()
   const expected = createHmac('sha256', secret).update(signed.toString().replaceAll('+', '%20')).digest('hex')
-  if (hmac.length !== expected.length || !timingSafeEqual(Buffer.from(hmac), Buffer.from(expected))) return 'bad hmac'
-  if (!query.get('code')) return 'no code'
+  if (hmac.length !== expected.length || !timingSafeEqual(Buffer.from(hmac), Buffer.from(expected))) {
+    return 'bad hmac'
+  }
+  if (!query.get('code')) {
+    return 'no code'
+  }
   return undefined
 }
 
 /** 'valid', 'invalid' (401), 'ip_restricted' or `http_<status>` for an Admin API call with this token. */
 async function admin(shop: string, accessToken: string): Promise<string> {
   const { status, json } = await adminQuery(shop, accessToken, '{ shop { name } }')
-  const data = json.data as { shop?: unknown } | undefined
-  if (status === 200 && data?.shop) return 'valid'
-  if (status === 401) return 'invalid'
+  const data = Option.getOrUndefined(decodeShopData(json.data))
+  if (status === 200 && data?.shop) {
+    return 'valid'
+  }
+  if (status === 401) {
+    return 'invalid'
+  }
   // The token authenticated (a bad one gets 401), but the app's IP allowlist blocks this machine: not a verdict.
-  if (status === 403 && /IP restrictions/i.test(String(json.errors))) return 'ip_restricted'
+  if (status === 403 && /IP restrictions/i.test(String(json.errors))) {
+    return 'ip_restricted'
+  }
   return `http_${status}`
 }
 
@@ -622,14 +740,16 @@ async function adminQuery(shop: string, accessToken: string, query: string): Pro
 /** The installation's granted scopes, normalised like `scopes()`. */
 async function grantedScopes(shop: string, accessToken: string): Promise<string> {
   const { json } = await adminQuery(shop, accessToken, '{ currentAppInstallation { accessScopes { handle } } }')
-  const data = json.data as { currentAppInstallation?: { accessScopes?: { handle: string }[] } } | undefined
+  const data = Option.getOrUndefined(decodeInstallationData(json.data))
   const handles = data?.currentAppInstallation?.accessScopes?.map((s) => s.handle)
   return handles ? scopes(handles.join(',')) : 'unavailable'
 }
 
 /** Sorted, de-duplicated, with the read scope each write scope implies (Shopify lists both for an installation). */
 function scopes(value: string | undefined): string {
-  if (typeof value !== 'string') return 'missing'
+  if (typeof value !== 'string') {
+    return 'missing'
+  }
   const list = value
     .split(',')
     .map((s) => s.trim())
@@ -662,7 +782,7 @@ async function rawMint(shop: string, apiKey: string, assertion: string) {
 
 async function readJson(res: Response): Promise<Json> {
   const value: unknown = await res.json().catch(() => undefined)
-  return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Json) : {}
+  return Option.getOrElse(decodeBody(value), () => ({}))
 }
 
 /** Only a short machine code: anything else could be free text from the body. */
@@ -676,10 +796,14 @@ function oauthError(json: Json): string {
 function appKey(suffix: '' | '_2'): AppTokenKey | undefined {
   const file = optionalEnv(`SHOPIFY_APP_TOKEN_KEY${suffix}_FILE`)
   const pem = file ? readFileSync(resolve(ROOT, file), 'utf8') : optionalEnv(`SHOPIFY_APP_TOKEN_KEY${suffix}`)
-  if (!pem) return undefined
+  if (!pem) {
+    return undefined
+  }
   const alg = optionalEnv(`SHOPIFY_APP_TOKEN_ALG${suffix}`) ?? 'ES256'
-  if (alg !== 'ES256' && alg !== 'RS256') die(`SHOPIFY_APP_TOKEN_ALG${suffix} must be ES256 or RS256`)
-  return { kid: env(`SHOPIFY_APP_TOKEN_KID${suffix}`), alg, privateKey: pem.replace(/\\n/g, '\n').trim() }
+  if (alg !== 'ES256' && alg !== 'RS256') {
+    die(`SHOPIFY_APP_TOKEN_ALG${suffix} must be ES256 or RS256`)
+  }
+  return { kid: env(`SHOPIFY_APP_TOKEN_KID${suffix}`), alg, privateKey: pem.replaceAll(String.raw`\n`, '\n').trim() }
 }
 
 async function signerFor(apiKey: string, key: AppTokenKey): Promise<AssertionSigner> {
@@ -775,7 +899,9 @@ function outcome(result: TokenCallResult): string {
 }
 
 function samePair(result: TokenCallResult, pair: Pair): string {
-  if (result.outcome !== 'success') return outcome(result)
+  if (result.outcome !== 'success') {
+    return outcome(result)
+  }
   return result.accessToken === pair.accessToken && result.refreshToken === pair.refreshToken ? 'same pair' : 'new pair'
 }
 
@@ -790,8 +916,10 @@ function refreshOf(pair: Pair): string {
 // ── State, env, misc ─────────────────────────────────────────────────────────
 
 function load({ fresh = false }: { fresh?: boolean } = {}): State {
-  if (fresh || !existsSync(STATE_FILE)) return { results: [], chains: {} }
-  return JSON.parse(readFileSync(STATE_FILE, 'utf8')) as State
+  if (fresh || !existsSync(STATE_FILE)) {
+    return { results: [], chains: {} }
+  }
+  return decodeState(readFileSync(STATE_FILE, 'utf8'))
 }
 
 function save(state: State): void {
@@ -810,16 +938,20 @@ function chainOf(state: State, role: Role): Chain {
   return state.chains[role] ?? die(`no chain for shop ${role}: rerun baseline`)
 }
 
-function shops(): [Role, string][] {
-  const list: [Role, string][] = [['a', shopEnv('SHOPIFY_SHOP') ?? die('SHOPIFY_SHOP is not set (.env)')]]
+function shops(): Array<[Role, string]> {
+  const list: Array<[Role, string]> = [['a', shopEnv('SHOPIFY_SHOP') ?? die('SHOPIFY_SHOP is not set (.env)')]]
   const b = shopEnv('SHOPIFY_SHOP_B')
-  if (b) list.push(['b', b])
+  if (b) {
+    list.push(['b', b])
+  }
   return list
 }
 
 function shopEnv(name: string): string | undefined {
   const raw = optionalEnv(name)
-  if (!raw) return undefined
+  if (!raw) {
+    return undefined
+  }
   return canonicalShop(raw.includes('.') ? raw : `${raw}.myshopify.com`) ?? die(`${name} is not a *.myshopify.com shop`)
 }
 
@@ -855,5 +987,7 @@ const phases: Record<(typeof PHASES)[number], () => Promise<void>> = {
   report,
 }
 const [phase, ...extra] = args.positionals
-if (extra.length || !PHASES.includes(phase as (typeof PHASES)[number])) die(USAGE)
-await phases[phase as (typeof PHASES)[number]]()
+if (extra.length > 0 || !isPhase(phase)) {
+  die(USAGE)
+}
+await phases[phase]()

@@ -1,13 +1,35 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (unreleased)
 
+- Renamed to `@chr33s/shopify-session-storage-do` (was
+  `@optizio/shopify-session-storage-do`). Update imports. The session tag is now
+  `Symbol.for('@chr33s/shopify-session-storage-do')` (`ISSUED` exports it; it is
+  never stored), and log lines carry `source: '@chr33s/shopify-session-storage-do'`.
+- Internals rewritten in Effect 4: the core is a set of Effect services
+  (`src/services`, `src/core`), the token client runs on Effect's `HttpClient`,
+  and the fleet functions are Effect programs. The public API, the stored data
+  and every outcome are unchanged; `effect` is the one runtime dependency.
+- Types are derived from Effect Schemas (`src/schema.ts`) and are now `readonly`.
+  Records read from storage are checked against the record schema.
+- Encryption, fingerprints and the client assertion run on `effect/crypto` and
+  `effect/jose`; ciphertexts, key ids and fingerprints are byte-for-byte the
+  same (pinned by golden tests).
+- Critical sections are synchronous transactions on the SQLite storage API, so
+  nothing can interleave with one. **The Durable Object class must be
+  SQLite-backed** (`new_sqlite_classes`, as the README always required); a
+  key-value-backed class now fails closed with a `kv_storage` configuration
+  error. Records written by 0.2.x are read as they are.
+- Tooling: TypeScript 7 with `@effect/tsgo`, Vitest 5 and `@effect/vitest`,
+  oxlint (type-aware, type-check, Effect rules, `@chr33s/effected-anti-slop`)
+  and oxfmt in place of Prettier; npm in place of pnpm, keeping the one-day release-age window (`.npmrc`).
+  `engines.node` is now `>=24`.
 - Fix (app-token primary mode): an exchange no longer lifts a mint rejection,
   so a refused mint isn't retried on every admin load; a rejection holds
   10 min, 4× longer per repeat, up to a day (it was a fixed day), and a mint
   that never left (`sign_failed`) stores none; a held rejection still serves a
   valid cached token; a failed lazy legacy import answers `tokenless
-(import_failed)`, not `none`; the install stub is no longer taken for a
+  (import_failed)`, not `none`; the install stub is no longer taken for a
   legacy record; the alarm wipes shops rejected or quarantined for 90 days;
   `appTokenFps` keeps 48 fingerprints; `invalidateAndRefresh` treats `''` as a
   failed token. In fallback mode, an app-token cache left by primary mode is

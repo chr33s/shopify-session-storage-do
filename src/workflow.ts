@@ -71,7 +71,11 @@ export function createRotateSecretsWorkflow<Env>(
   }
 }
 
-/** Casts are safe: step outputs are plain JSON. */
+/**
+ * Casts are safe: step outputs are plain JSON, and the durations are this package's own literals ('30 seconds',
+ * '7 days'), which rotation.ts types as strings so it stays free of the Workers types.
+ */
+/* oxlint-disable typescript/no-unsafe-type-assertion */
 function adapt(step: WorkflowStep): RotationStep {
   return {
     do: <T>(name: string, config: RotationStepConfig, callback: () => Promise<T>) =>
@@ -81,3 +85,4 @@ function adapt(step: WorkflowStep): RotationStep {
       step.waitForEvent(name, { type: options.type, timeout: options.timeout as WorkflowSleepDuration }),
   }
 }
+/* oxlint-enable typescript/no-unsafe-type-assertion */

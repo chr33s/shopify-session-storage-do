@@ -14,16 +14,24 @@ const MYSHOPIFY_IO = /^[a-z0-9][a-z0-9_-]*\.myshopify\.io$/
  * nothing else may reach either.
  */
 export function canonicalShop(input: string, options: ShopOptions = {}): string | undefined {
-  if (typeof input !== 'string') return undefined
+  if (typeof input !== 'string') {
+    return undefined
+  }
   const shop = input.trim().toLowerCase().replace(/\/+$/, '')
-  if (MYSHOPIFY_COM.test(shop)) return shop
-  if (options.allowMyshopifyIo && MYSHOPIFY_IO.test(shop)) return shop
+  if (MYSHOPIFY_COM.test(shop)) {
+    return shop
+  }
+  if (options.allowMyshopifyIo && MYSHOPIFY_IO.test(shop)) {
+    return shop
+  }
   return undefined
 }
 
 /** The shop of an offline session id (`offline_<shop>`), or `undefined` for anything else. */
 export function shopFromOfflineId(id: string, options: ShopOptions = {}): string | undefined {
-  if (typeof id !== 'string' || !id.startsWith(LEGACY_OFFLINE_PREFIX)) return undefined
+  if (typeof id !== 'string' || !id.startsWith(LEGACY_OFFLINE_PREFIX)) {
+    return undefined
+  }
   return canonicalShop(id.slice(LEGACY_OFFLINE_PREFIX.length), options)
 }
 

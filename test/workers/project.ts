@@ -13,18 +13,18 @@ function randomKey(): string {
 const ENCRYPTION_KEYS = `${randomKey()},${randomKey()}`
 
 /** One Workers project over test/workers/wrangler.jsonc, optionally at another compatibility date. */
-export function workersProject(name: string, compatibilityDate?: string) {
+export function workersProject(name: string, compatibilityDate: string) {
   return defineConfig({
     root: fileURLToPath(new URL('.', import.meta.url)),
     plugins: [
       cloudflareTest({
         wrangler: { configPath: './wrangler.jsonc' },
         miniflare: {
-          ...(compatibilityDate ? { compatibilityDate } : {}),
+          compatibilityDate,
           bindings: {
             SHOPIFY_API_SECRET: 'test-api-secret',
             SHOPIFY_SESSION_ENCRYPTION_KEYS: ENCRYPTION_KEYS,
-            TEST_COMPATIBILITY_DATE: compatibilityDate ?? OLDEST_COMPATIBILITY_DATE,
+            TEST_COMPATIBILITY_DATE: compatibilityDate,
           },
         },
       }),

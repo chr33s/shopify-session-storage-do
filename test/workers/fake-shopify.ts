@@ -7,10 +7,17 @@
 //   shop. Exchanges themselves aren't sent over HTTP: tests hand the pair to `putSession`.
 // - Migrating a legacy token retires it at once (it is no longer accepted anywhere else); repeating the identical
 //   request returns the same pair.
+// - Client credentials: an unknown client id answers `400 application_cannot_be_found`, a secret that isn't active
+//   `400 invalid_request` (both recorded as calls). Secret rotation: `addSecret()` makes a second secret active
+//   alongside the first; every pair is pinned to the secret its request was first sent with (a replay with the other
+//   secret returns the same pair, still pinned to the first); `revokeSecret()` kills the access tokens pinned to it,
+//   while refresh tokens issued under it still refresh with a secret that is active.
 // - The application-only grant (client credentials with a client assertion) checks the assertion against the
 //   registered public keys, accepts each `jti` once, and mints a token without a refresh token for an installed shop.
-//   It doesn't use the client secret, so it keeps working after `revokeSecret()`.
+//   A second mint within the minute returns the same token. It doesn't use the client secret, so it keeps working
+//   after `revokeSecret()`.
 // - Scripted responses, a fixed delay and holds simulate failures, slow calls and lost responses.
+import { Schema } from 'effect'
 
 export const API_KEY = 'test-api-key'
 export const API_SECRET = 'test-api-secret'
@@ -18,6 +25,8 @@ export const ACCESS_TOKEN_LIFETIME_S = 3600
 export const REFRESH_TOKEN_LIFETIME_S = 90 * 86_400
 
 export const APP_TOKEN_LIFETIME_S = 3599
+/** A second mint with the same key within this long returns the same token. */
+export const APP_TOKEN_REUSE_MS = 60_000
 /** The test app's signing key (ES256). Test-only: its public half is what the fake registers. */
 export const APP_KEY_ID = 'test-app-key-1'
 export const APP_PRIVATE_JWK: JsonWebKey = {
@@ -32,6 +41,28 @@ const TOKEN_PATH = '/admin/oauth/access_token'
 const JWT_BEARER = 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer'
 const TOKEN_EXCHANGE = 'urn:ietf:params:oauth:grant-type:token-exchange'
 const OFFLINE_ACCESS_TOKEN = 'urn:shopify:params:oauth:token-type:offline-access-token'
+
+// What the fake reads from requests. Every field is optional and untyped: a wrong value is the endpoint's answer to
+// give, not a decode failure.
+const field = Schema.optionalKey(Schema.Unknown)
+const decodeTokenRequest = Schema.decodeUnknownSync(
+  Schema.fromJsonString(
+    Schema.Struct({
+      client_id: field,
+      client_secret: field,
+      grant_type: field,
+      refresh_token: field,
+      subject_token: field,
+      subject_token_type: field,
+      requested_token_type: field,
+      expiring: field,
+    }),
+  ),
+)
+const decodeHeader = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Struct({ alg: field, kid: field })))
+const decodeClaims = Schema.decodeUnknownSync(
+  Schema.fromJsonString(Schema.Struct({ iss: field, sub: field, aud: field, iat: field, exp: field, jti: field })),
+)
 
 export type Pair = {
   accessToken: string
@@ -68,38 +99,47 @@ export class Hold {
   }
 
   /** Resolves once the held call has been processed and is waiting. */
-  async waitReached(timeoutMs = 5_000): Promise<void> {
+  async waitReached(timeoutMs = 5000): Promise<void> {
     await poll(() => this.reached, timeoutMs, 'a held call')
   }
 }
 
 type RefreshState = { shop: string; retired: boolean; parent?: string; next?: Pair }
+type AppToken = { token: string; mintedAt: number }
 type LegacyState = { shop: string; pair?: Pair }
 
 export class FakeShopify {
-  readonly calls: Call[] = []
+  readonly calls: Array<Call> = []
   /** Added to every call after it is processed. */
   delayMs = 0
   scope = 'read_products,write_discounts'
   private counter = 0
   private readonly refreshTokens = new Map<string, RefreshState>()
   private readonly legacyTokens = new Map<string, LegacyState>()
-  private readonly scripts = new Map<string, Scripted[]>()
-  private readonly holds = new Map<string, Hold[]>()
-  private readonly minted = new Map<string, Pair[]>()
-  private secret = API_SECRET
+  private readonly scripts = new Map<string, Array<Scripted>>()
+  private readonly holds = new Map<string, Array<Hold>>()
+  private readonly minted = new Map<string, Array<Pair>>()
+  /** Active client secrets, oldest first. */
+  private secrets: Array<string> = [API_SECRET]
+  /** The secret each access token is pinned to. */
+  private readonly pins = new Map<string, string>()
   private readonly uninstalled = new Set<string>()
   private readonly revokedKeys = new Set<string>()
   private readonly jtis = new Set<string>()
-  private readonly appTokens = new Map<string, string[]>()
+  private readonly appTokens = new Map<string, Array<string>>()
+  private readonly lastAppToken = new Map<string, AppToken>()
+  private readonly open = new Map<string, number>()
 
   reset(): void {
     this.calls.length = 0
-    this.secret = API_SECRET
+    this.secrets = [API_SECRET]
+    this.pins.clear()
     this.uninstalled.clear()
     this.revokedKeys.clear()
     this.jtis.clear()
     this.appTokens.clear()
+    this.lastAppToken.clear()
+    this.open.clear()
     this.delayMs = 0
     this.scope = 'read_products,write_discounts'
     this.refreshTokens.clear()
@@ -109,30 +149,62 @@ export class FakeShopify {
     this.minted.clear()
   }
 
-  /** A library token exchange: a new pair, and every other refresh token of the shop retired. */
+  /**
+   * A library token exchange: a new pair, and every other refresh token of the shop retired. Sent with the newest
+   * active secret (the one the app is deployed with), which the pair is pinned to.
+   */
   exchange(shop: string): Pair {
     this.retireAll(shop)
-    return this.mint(shop)
+    return this.mint(shop, this.secrets.at(-1) ?? API_SECRET)
   }
 
-  /** An emergency revocation: refreshes and migrations sent with the secret are refused. */
-  revokeSecret(): void {
-    this.secret = 'revoked'
+  /** The merchant rotates the client secret: `secret` is active alongside the current ones until they are revoked. */
+  addSecret(secret: string): void {
+    this.secrets = [...this.secrets.filter((s) => s !== secret), secret]
+  }
+
+  /**
+   * Revokes a client secret: requests sent with it are refused and the access tokens pinned to it stop working.
+   * Revoking the last active one (an emergency revocation) rotates to a new secret this test Worker doesn't have.
+   */
+  revokeSecret(secret = API_SECRET): void {
+    this.secrets = this.secrets.filter((s) => s !== secret)
+    if (this.secrets.length === 0) {
+      this.secrets.push(`rotated-${random()}`)
+    }
+  }
+
+  /** The secret an access token is pinned to. */
+  pinnedTo(accessToken: string): string | undefined {
+    return this.pins.get(accessToken)
+  }
+
+  /** Whether the Admin API would accept this access token's credentials (expiry aside): its secret isn't revoked. */
+  accessTokenWorks(accessToken: string): boolean {
+    const secret = this.pins.get(accessToken)
+    return secret !== undefined && this.secrets.includes(secret)
   }
 
   /** The merchant uninstalls the app: every token of the shop stops working. */
   uninstall(shop: string): void {
     this.retireAll(shop)
     this.uninstalled.add(shop)
+    this.lastAppToken.delete(shop)
   }
 
-  /** Assertions signed with this key are rejected from now on. */
+  /** Assertions signed with this key are rejected from now on, and the tokens it minted end. */
   revokeKey(kid: string): void {
     this.revokedKeys.add(kid)
+    this.lastAppToken.clear()
+  }
+
+  /** Calls for the shop that Shopify hasn't answered yet (held, delayed or being processed). */
+  inFlight(shop: string): number {
+    return this.open.get(shop) ?? 0
   }
 
   /** Application-only tokens issued for the shop, oldest first. */
-  appTokensFor(shop: string): string[] {
+  appTokensFor(shop: string): Array<string> {
     return [...(this.appTokens.get(shop) ?? [])]
   }
 
@@ -144,7 +216,7 @@ export class FakeShopify {
   }
 
   /** Queue responses for the shop's next calls, in order. */
-  script(shop: string, ...responses: Scripted[]): void {
+  script(shop: string, ...responses: Array<Scripted>): void {
     this.scripts.set(shop, [...(this.scripts.get(shop) ?? []), ...responses])
   }
 
@@ -154,19 +226,21 @@ export class FakeShopify {
     return hold
   }
 
-  callsFor(shop: string, grant?: Grant): Call[] {
+  callsFor(shop: string, grant?: Grant): Array<Call> {
     return this.calls.filter((call) => call.shop === shop && (grant === undefined || call.grant === grant))
   }
 
   /** Every pair issued for the shop (exchanges, refreshes, migrations), oldest first. */
-  pairsFor(shop: string): Pair[] {
+  pairsFor(shop: string): Array<Pair> {
     return [...(this.minted.get(shop) ?? [])]
   }
 
   /** The most recently issued pair for the shop. */
   lastPair(shop: string): Pair {
     const pair = this.minted.get(shop)?.at(-1)
-    if (!pair) throw new Error(`no pair issued for ${shop}`)
+    if (!pair) {
+      throw new Error(`no pair issued for ${shop}`)
+    }
     return pair
   }
 
@@ -183,40 +257,56 @@ export class FakeShopify {
     if (url.protocol !== 'https:' || url.pathname !== TOKEN_PATH || request.method !== 'POST') {
       return json(404, { errors: 'Not Found' })
     }
-    if (request.headers.get('content-type') === 'application/x-www-form-urlencoded') {
-      return this.clientCredentials(shop, new URLSearchParams(await request.text()))
+    this.open.set(shop, this.inFlight(shop) + 1)
+    try {
+      if (request.headers.get('content-type') === 'application/x-www-form-urlencoded') {
+        return await this.clientCredentials(shop, new URLSearchParams(await request.text()))
+      }
+      return await this.secretGrant(shop, await request.text())
+    } finally {
+      this.open.set(shop, this.inFlight(shop) - 1)
     }
-    const body = (await request.json()) as Record<string, unknown>
-    if (body['client_id'] !== API_KEY || body['client_secret'] !== this.secret) {
-      return json(400, { error: 'invalid_client' })
-    }
+  }
+
+  private async secretGrant(shop: string, text: string): Promise<Response> {
+    const body = decodeTokenRequest(text)
     let grant: Grant
     let presented: unknown
-    if (body['grant_type'] === 'refresh_token') {
+    if (body.grant_type === 'refresh_token') {
       grant = 'refresh'
-      presented = body['refresh_token']
+      presented = body.refresh_token
     } else if (
-      body['grant_type'] === TOKEN_EXCHANGE &&
-      body['subject_token_type'] === OFFLINE_ACCESS_TOKEN &&
-      body['requested_token_type'] === OFFLINE_ACCESS_TOKEN &&
-      body['expiring'] === '1'
+      body.grant_type === TOKEN_EXCHANGE &&
+      body.subject_token_type === OFFLINE_ACCESS_TOKEN &&
+      body.requested_token_type === OFFLINE_ACCESS_TOKEN &&
+      body.expiring === '1'
     ) {
       grant = 'migrate'
-      presented = body['subject_token']
+      presented = body.subject_token
     } else {
       return json(400, { error: 'unsupported_grant_type' })
     }
-    if (typeof presented !== 'string') return json(400, { error: 'invalid_request' })
+    if (typeof presented !== 'string') {
+      return json(400, { error: 'invalid_request' })
+    }
 
+    const secret = typeof body.client_secret === 'string' ? body.client_secret : undefined
     const call: Call = { shop, grant, presented, status: 0 }
     this.calls.push(call)
-    const scripted = this.scripts.get(shop)?.shift()
     let response: Response
-    if (scripted && !scripted.processed) {
-      response = toResponse(scripted)
+    if (body.client_id !== API_KEY) {
+      response = json(400, { error: 'application_cannot_be_found' })
+    } else if (secret === undefined || !this.secrets.includes(secret)) {
+      response = json(400, { error: 'invalid_request', error_description: 'Invalid client credentials' })
     } else {
-      const processed = grant === 'refresh' ? this.refresh(shop, presented) : this.migrate(shop, presented)
-      response = scripted ? toResponse(scripted) : processed
+      const scripted = this.scripts.get(shop)?.shift()
+      if (scripted && !scripted.processed) {
+        response = toResponse(scripted)
+      } else {
+        const processed =
+          grant === 'refresh' ? this.refresh(shop, presented, secret) : this.migrate(shop, presented, secret)
+        response = scripted ? toResponse(scripted) : processed
+      }
     }
     call.status = response.status
     return this.respond(shop, response)
@@ -236,7 +326,7 @@ export class FakeShopify {
       .toString()
       .split('&')
       .map((pair) => pair.split('=')[0])
-      .sort()
+      .sort((a, b) => (a ?? '').localeCompare(b ?? ''))
       .join(',')
     if (
       keys !== 'client_assertion,client_assertion_type,client_id,grant_type' ||
@@ -249,18 +339,31 @@ export class FakeShopify {
     if (!(await this.validAssertion(shop, form.get('client_assertion') ?? ''))) {
       return json(401, { error: 'invalid_client' })
     }
-    if (this.uninstalled.has(shop) || !this.minted.has(shop)) return json(401, { error: 'invalid_client' })
+    if (this.uninstalled.has(shop) || !this.minted.has(shop)) {
+      return json(401, { error: 'invalid_client' })
+    }
+    // One signing key is registered, so tokens are per shop: within the minute, the same one again.
+    const now = clock.now()
+    const last = this.lastAppToken.get(shop)
+    if (last && now - last.mintedAt < APP_TOKEN_REUSE_MS) {
+      return json(200, { access_token: last.token, scope: this.scope, expires_in: APP_TOKEN_LIFETIME_S })
+    }
     const token = `shpat_app_${++this.counter}_${random()}`
     this.appTokens.set(shop, [...(this.appTokens.get(shop) ?? []), token])
+    this.lastAppToken.set(shop, { token, mintedAt: now })
     return json(200, { access_token: token, scope: this.scope, expires_in: APP_TOKEN_LIFETIME_S })
   }
 
   private async validAssertion(shop: string, jwt: string): Promise<boolean> {
     const [header, claims, signature] = jwt.split('.')
-    if (!header || !claims || !signature) return false
-    const h = JSON.parse(decode(header)) as Record<string, unknown>
-    const c = JSON.parse(decode(claims)) as Record<string, unknown>
-    if (h['alg'] !== 'ES256' || h['kid'] !== APP_KEY_ID || this.revokedKeys.has(APP_KEY_ID)) return false
+    if (!header || !claims || !signature) {
+      return false
+    }
+    const h = decodeHeader(decode(header))
+    const c = decodeClaims(decode(claims))
+    if (h.alg !== 'ES256' || h.kid !== APP_KEY_ID || this.revokedKeys.has(APP_KEY_ID)) {
+      return false
+    }
     const { d: _d, ...publicJwk } = APP_PRIVATE_JWK
     const key = await crypto.subtle.importKey('jwk', publicJwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, [
       'verify',
@@ -271,22 +374,22 @@ export class FakeShopify {
       bytes(signature),
       new TextEncoder().encode(`${header}.${claims}`),
     )
-    const iat = c['iat']
-    const exp = c['exp']
-    const jti = c['jti']
+    const { iat, exp, jti } = c
     const now = Math.floor(clock.now() / 1000)
     const valid =
       verified &&
-      c['iss'] === API_KEY &&
-      c['sub'] === API_KEY &&
-      c['aud'] === `https://${shop}${TOKEN_PATH}` &&
+      c.iss === API_KEY &&
+      c.sub === API_KEY &&
+      c.aud === `https://${shop}${TOKEN_PATH}` &&
       typeof iat === 'number' &&
       typeof exp === 'number' &&
       exp > now &&
       exp - iat <= 300 &&
       typeof jti === 'string' &&
       !this.jtis.has(jti)
-    if (valid) this.jtis.add(jti)
+    if (valid) {
+      this.jtis.add(jti)
+    }
     return valid
   }
 
@@ -296,11 +399,15 @@ export class FakeShopify {
       hold.reached = true
       await poll(() => hold.released, 30_000, 'the hold to be released')
     }
-    if (this.delayMs > 0) await new Promise((resolve) => setTimeout(resolve, this.delayMs))
+    if (this.delayMs > 0) {
+      await new Promise((resolve) => {
+        setTimeout(resolve, this.delayMs)
+      })
+    }
     return response
   }
 
-  private refresh(shop: string, presented: string): Response {
+  private refresh(shop: string, presented: string, secret: string): Response {
     const state = this.refreshTokens.get(presented)
     if (!state || state.shop !== shop || state.retired) {
       return json(401, { error: 'invalid_grant', error_description: 'This request requires an active refresh_token' })
@@ -308,23 +415,28 @@ export class FakeShopify {
     // Presenting a refresh token retires the one it replaced.
     if (state.parent) {
       const parent = this.refreshTokens.get(state.parent)
-      if (parent) parent.retired = true
+      if (parent) {
+        parent.retired = true
+      }
     }
-    state.next ??= this.mint(shop, presented)
+    // A replay returns the pair the first presentation got, pinned to the secret that one was sent with.
+    state.next ??= this.mint(shop, secret, presented)
     return success(state.next)
   }
 
-  private migrate(shop: string, presented: string): Response {
+  private migrate(shop: string, presented: string, secret: string): Response {
     const state = this.legacyTokens.get(presented)
-    if (!state || state.shop !== shop) return json(400, { error: 'invalid_subject_token' })
+    if (!state || state.shop !== shop) {
+      return json(400, { error: 'invalid_subject_token' })
+    }
     if (!state.pair) {
       this.retireAll(shop)
-      state.pair = this.mint(shop)
+      state.pair = this.mint(shop, secret)
     }
     return success(state.pair)
   }
 
-  private mint(shop: string, parent?: string): Pair {
+  private mint(shop: string, secret: string, parent?: string): Pair {
     const n = ++this.counter
     const pair: Pair = {
       accessToken: `shpat_${n}_${random()}`,
@@ -334,12 +446,17 @@ export class FakeShopify {
       refreshTokenExpiresIn: REFRESH_TOKEN_LIFETIME_S,
     }
     this.refreshTokens.set(pair.refreshToken, { shop, retired: false, parent })
+    this.pins.set(pair.accessToken, secret)
     this.minted.set(shop, [...(this.minted.get(shop) ?? []), pair])
     return pair
   }
 
   private retireAll(shop: string): void {
-    for (const state of this.refreshTokens.values()) if (state.shop === shop) state.retired = true
+    for (const state of this.refreshTokens.values()) {
+      if (state.shop === shop) {
+        state.retired = true
+      }
+    }
   }
 }
 
@@ -358,7 +475,7 @@ function decode(segment: string): string {
 }
 
 function bytes(segment: string): Uint8Array<ArrayBuffer> {
-  return Uint8Array.from(atob(segment.replace(/-/g, '+').replace(/_/g, '/')), (char) => char.charCodeAt(0))
+  return Uint8Array.from(atob(segment.replaceAll('-', '+').replaceAll('_', '/')), (char) => char.charCodeAt(0))
 }
 
 function toResponse(scripted: Scripted): Response {
@@ -377,8 +494,12 @@ function json(status: number, body: unknown): Response {
 async function poll(done: () => boolean, timeoutMs: number, what: string): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (!done()) {
-    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`)
-    await new Promise((resolve) => setTimeout(resolve, 5))
+    if (Date.now() > deadline) {
+      throw new Error(`timed out waiting for ${what}`)
+    }
+    await new Promise((resolve) => {
+      setTimeout(resolve, 5)
+    })
   }
 }
 
@@ -389,6 +510,7 @@ function random(): string {
 declare global {
   var __fakeShopify: FakeShopify | undefined
   var __testClockOffsetMs: number | undefined
+  var __testDeployedApiSecret: string | undefined
 }
 
 export function fakeShopify(): FakeShopify {
@@ -403,5 +525,20 @@ export const clock = {
   },
   reset(): void {
     globalThis.__testClockOffsetMs = 0
+  },
+}
+
+/**
+ * The client secret the objects are deployed with: the Worker's SHOPIFY_API_SECRET until a test deploys another. An
+ * object reads it when it builds its core, so a deploy reaches only objects (re)started after it.
+ */
+export const deployment = {
+  apiSecret: (env: { SHOPIFY_API_SECRET: string }): string =>
+    globalThis.__testDeployedApiSecret ?? env.SHOPIFY_API_SECRET,
+  deploy(secret: string): void {
+    globalThis.__testDeployedApiSecret = secret
+  },
+  reset(): void {
+    globalThis.__testDeployedApiSecret = undefined
   },
 }

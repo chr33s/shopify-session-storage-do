@@ -1,8 +1,9 @@
-// Type-level checks, enforced by `tsc -p test/workers/tsconfig.json` (pnpm run typecheck). The runtime part only
+// Type-level checks, enforced by `tsc -p test/workers/tsconfig.json` (npm run typecheck). The runtime part only
 // confirms the wrappers hand the class back.
 
 import type { DurableObject } from 'cloudflare:workers'
-import { expect, expectTypeOf, it } from 'vitest'
+import { expect, expectTypeOf, it } from '@effect/vitest'
+import { Effect } from 'effect'
 
 import { createShopSessionsDurableObject } from '../../src/durable-object.js'
 import type { ShopSessionsDurableObject, ShopSessionsDurableObjectClass } from '../../src/durable-object.js'
@@ -33,33 +34,39 @@ const ShopSessionsClass = createShopSessionsDurableObject<AppEnv>({
   report: (error, context) => void [error.message, context.op],
 })
 
-it('passes through Sentry-style Durable Object wrappers with its type intact', () => {
-  const Instrumented = instrumentDurableObjectWithSentry(
-    (env: AppEnv) => ({ dsn: env.SENTRY_DSN, enableRpcTracePropagation: true }),
-    ShopSessionsClass,
-  )
-  expectTypeOf(Instrumented).toEqualTypeOf<ShopSessionsDurableObjectClass<AppEnv>>()
-  expect(Instrumented).toBe(ShopSessionsClass)
+it.effect('passes through Sentry-style Durable Object wrappers with its type intact', () =>
+  Effect.sync(() => {
+    const Instrumented = instrumentDurableObjectWithSentry(
+      (env: AppEnv) => ({ dsn: env.SENTRY_DSN, enableRpcTracePropagation: true }),
+      ShopSessionsClass,
+    )
+    expectTypeOf(Instrumented).toEqualTypeOf<ShopSessionsDurableObjectClass<AppEnv>>()
+    expect(Instrumented).toBe(ShopSessionsClass)
 
-  // Apps on `wrangler types` use `Cloudflare.Env` as their Env.
-  const WorkerEnvClass = createShopSessionsDurableObject<Cloudflare.Env>({ registry: (env) => ({ kv: env.REGISTRY }) })
-  const Wrapped = wrapDurableObject<Cloudflare.Env>()({}, WorkerEnvClass)
-  expectTypeOf(Wrapped).toEqualTypeOf<ShopSessionsDurableObjectClass<Cloudflare.Env>>()
+    // Apps on generated types (`cf workers types`, `wrangler types`) use `Cloudflare.Env` as their Env.
+    const WorkerEnvClass = createShopSessionsDurableObject<Cloudflare.Env>({
+      registry: (env) => ({ kv: env.REGISTRY }),
+    })
+    const Wrapped = wrapDurableObject<Cloudflare.Env>()({}, WorkerEnvClass)
+    expectTypeOf(Wrapped).toEqualTypeOf<ShopSessionsDurableObjectClass<Cloudflare.Env>>()
 
-  expectTypeOf<ShopSessionsDurableObject<AppEnv>>().toExtend<DurableObject<AppEnv>>()
-  expectTypeOf<ShopSessionsDurableObject<AppEnv>>().toExtend<ShopSessionsRpc>()
-  expectTypeOf<InstanceType<typeof ShopSessionsClass>['alarm']>().toEqualTypeOf<() => Promise<void>>()
-  // The stub of a namespace bound to the class exposes the RPC methods.
-  expectTypeOf<DurableObjectStub<ShopSessionsDurableObject<AppEnv>>['getSession']>().toBeFunction()
+    expectTypeOf<ShopSessionsDurableObject<AppEnv>>().toExtend<DurableObject<AppEnv>>()
+    expectTypeOf<ShopSessionsDurableObject<AppEnv>>().toExtend<ShopSessionsRpc>()
+    expectTypeOf<InstanceType<typeof ShopSessionsClass>['alarm']>().toEqualTypeOf<() => Promise<void>>()
+    // The stub of a namespace bound to the class exposes the RPC methods.
+    expectTypeOf<DurableObjectStub<ShopSessionsDurableObject<AppEnv>>['getSession']>().toBeFunction()
 
-  class NotADurableObject {
-    constructor(_ctx: DurableObjectState, _env: AppEnv) {}
-  }
-  // @ts-expect-error Sentry's wrapper only takes Durable Object classes.
-  instrumentDurableObjectWithSentry((env: AppEnv) => ({ dsn: env.SENTRY_DSN }), NotADurableObject)
-})
+    class NotADurableObject {
+      constructor(_ctx: DurableObjectState, _env: AppEnv) {}
+    }
+    // @ts-expect-error Sentry's wrapper only takes Durable Object classes.
+    instrumentDurableObjectWithSentry((env: AppEnv) => ({ dsn: env.SENTRY_DSN }), NotADurableObject)
+  }),
+)
 
-it('requires a registry', () => {
-  // @ts-expect-error `registry` is required.
-  expect(() => createShopSessionsDurableObject<AppEnv>({})).toThrow(/registry/)
-})
+it.effect('requires a registry', () =>
+  Effect.sync(() => {
+    // @ts-expect-error `registry` is required.
+    expect(() => createShopSessionsDurableObject<AppEnv>({})).toThrow(/registry/)
+  }),
+)

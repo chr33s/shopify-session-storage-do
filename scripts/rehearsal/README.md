@@ -34,8 +34,8 @@ SHOPIFY_APP_TOKEN_KID_2=app-key-2
 Generate each key pair with:
 
 ```bash
-pnpm app-token-key --kid app-key-1   # writes app-key-1.pem and app-key-1.jwk.json
-pnpm app-token-key --kid app-key-2
+npm run app-token-key -- --kid app-key-1   # writes app-key-1.pem and app-key-1.jwk.json
+npm run app-token-key -- --kid app-key-2
 ```
 
 Register each printed JWK in the Dev Dashboard (Settings > Credentials > Public
@@ -50,9 +50,9 @@ you copy the code from the address bar. Override it with `REHEARSAL_REDIRECT_URI
 ## Run
 
 ```bash
-pnpm rehearsal baseline --dev-store
+npm run rehearsal -- baseline --dev-store
 # open the printed URL, approve, copy the URL of the error page you land on, then promptly:
-pnpm rehearsal baseline --dev-store --callback '<that URL>'
+npm run rehearsal -- baseline --dev-store --callback '<that URL>'
 ```
 
 With `SHOPIFY_SHOP_B` set, the second command prints shop B's URL; repeat the

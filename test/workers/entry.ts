@@ -4,7 +4,7 @@ import { createShopSessionsDurableObject } from '../../src/durable-object.js'
 import { createRotateSecretsWorkflow } from '../../src/workflow.js'
 import type { RotationParams } from '../../src/workflow.js'
 import type { ShopSessionsDurableObject } from '../../src/durable-object.js'
-import { APP_KEY_ID, APP_PRIVATE_JWK, clock, fakeShopify } from './fake-shopify.js'
+import { APP_KEY_ID, APP_PRIVATE_JWK, clock, deployment, fakeShopify } from './fake-shopify.js'
 
 export type Env = {
   SHOP_SESSIONS: DurableObjectNamespace<ShopSessionsDurableObject<Env>>
@@ -12,6 +12,8 @@ export type Env = {
   NO_CREDENTIALS: DurableObjectNamespace<ShopSessionsDurableObject<Env>>
   APP_TOKENS: DurableObjectNamespace<ShopSessionsDurableObject<Env>>
   APP_TOKEN_PRIMARY: DurableObjectNamespace<ShopSessionsDurableObject<Env>>
+  /** Declared with `new_classes`, not `new_sqlite_classes`: a configuration the object must refuse. */
+  KV_BACKED: DurableObjectNamespace<ShopSessionsDurableObject<Env>>
   REGISTRY: KVNamespace
   LEGACY: KVNamespace
   ROTATION_REGISTRY: KVNamespace
@@ -32,6 +34,8 @@ export const TestShopSessions = createShopSessionsDurableObject<Env>({
   registry: (env) => ({ kv: env.REGISTRY }),
   legacyKv: (env) => env.LEGACY,
   migrateLegacy: () => true,
+  // SHOPIFY_API_SECRET unless a test has deployed another (the rotation test).
+  apiSecretKey: (env) => deployment.apiSecret(env),
   ...testing,
 })
 
@@ -53,6 +57,11 @@ export const AppTokenPrimaryShopSessions = createShopSessionsDurableObject<Env>(
 export const BrokenKeyringShopSessions = createShopSessionsDurableObject<Env>({
   registry: (env) => ({ kv: env.REGISTRY }),
   encryptionKeys: () => 'bm90IGEga2V5',
+  ...testing,
+})
+
+export const KvBackedShopSessions = createShopSessionsDurableObject<Env>({
+  registry: (env) => ({ kv: env.REGISTRY }),
   ...testing,
 })
 

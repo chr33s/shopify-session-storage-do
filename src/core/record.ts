@@ -8,13 +8,20 @@ import type {
   FallbackToken,
   GetSessionResult,
   NeedsReauthReason,
+  PutSessionResult,
   Sealed,
   ShopRecord,
   ShopSessionStatus,
   TokenlessReason,
 } from '../types.js'
 
-export const SECOND = 1_000
+/** Answers the put, report and invalidate paths share. */
+export const IGNORED = { status: 'ignored_stale' } as const
+export const MERGED: PutSessionResult = { status: 'merged' }
+/** Token calls a rollover starts or joins before it gives up on a record that keeps changing. */
+export const MAX_ROLLOVER_ROUNDS = 3
+
+export const SECOND = 1000
 export const MINUTE = 60 * SECOND
 export const HOUR = 60 * MINUTE
 export const DAY = 24 * HOUR
@@ -74,18 +81,30 @@ export type Alternate = { refresh: Sealed; fp: string; expires?: number }
 /** Drops keys whose value is `undefined`, so stored records and answers stay tidy. */
 export function strip<T extends object>(value: T): T {
   const out = { ...value }
-  for (const key of Object.keys(out) as (keyof T)[]) if (out[key] === undefined) delete out[key]
+  for (const [key, entry] of Object.entries(out)) {
+    if (entry === undefined) {
+      Reflect.deleteProperty(out, key)
+    }
+  }
   return out
 }
 
 export function clampMinValidity(ms: number | undefined): number {
-  if (typeof ms !== 'number' || !Number.isFinite(ms)) return HARD_FLOOR
+  if (typeof ms !== 'number' || !Number.isFinite(ms)) {
+    return HARD_FLOOR
+  }
   return Math.min(MAX_MIN_VALIDITY, Math.max(HARD_FLOOR, ms))
 }
 
-/** A positive, finite number of seconds, as Shopify's `expires_in` fields should be. */
+/** Longer than any lifetime Shopify grants; past it an `expires_in` is treated as missing. */
+const MAX_LIFETIME_SECONDS = 10 * 365 * 24 * 60 * 60
+
+/**
+ * A positive number of seconds, as Shopify's `expires_in` fields should be, small enough that an expiry computed from
+ * it stays a finite ms epoch (the stored record's schema requires one).
+ */
 export function validSeconds(value: unknown): value is number {
-  return typeof value === 'number' && Number.isFinite(value) && value > 0
+  return typeof value === 'number' && value > 0 && value <= MAX_LIFETIME_SECONDS
 }
 
 export function nonEmpty(value: unknown): string | undefined {
@@ -107,7 +126,9 @@ export function delay(
   mode: DelayMode,
   options: { retryAfterMs?: number; episodeMs?: number } = {},
 ): number {
-  if (kind !== 'transient') return (options.episodeMs ?? 0) >= LONG_BACKOFF_AFTER ? DAY : LONG_BACKOFF
+  if (kind !== 'transient') {
+    return (options.episodeMs ?? 0) >= LONG_BACKOFF_AFTER ? DAY : LONG_BACKOFF
+  }
   const n = Math.max(1, Math.floor(count))
   const retryAfter =
     options.retryAfterMs !== undefined && Number.isFinite(options.retryAfterMs) && options.retryAfterMs >= 0
@@ -117,7 +138,9 @@ export function delay(
     const step = ALARM_BACKOFF[Math.min(n, ALARM_BACKOFF.length) - 1] ?? LONG_BACKOFF
     return retryAfter === undefined ? step : Math.max(step, retryAfter)
   }
-  if (retryAfter !== undefined) return retryAfter
+  if (retryAfter !== undefined) {
+    return retryAfter
+  }
   return Math.min(INTERACTIVE_BACKOFF_MAX, INTERACTIVE_BACKOFF_BASE * 2 ** Math.min(n - 1, 20))
 }
 
@@ -163,7 +186,9 @@ export function isCurrentPair(record: ShopRecord, obtainedBefore: number): boole
 
 /** The token call this record can make, if any. */
 export function tokenIntent(record: ShopRecord): TokenIntent | undefined {
-  if (isLegacy(record)) return record.token ? 'migrate' : undefined
+  if (isLegacy(record)) {
+    return record.token ? 'migrate' : undefined
+  }
   return record.refresh ? 'refresh' : undefined
 }
 
@@ -175,16 +200,26 @@ export function inCooldown(record: ShopRecord, now: number, credFp: string): boo
 
 function effectiveRetryAt(record: ShopRecord, now: number, credFp: string): number | undefined {
   const failures = record.failures
-  if (!failures) return undefined
+  if (!failures) {
+    return undefined
+  }
   return failures.credFp === credFp ? failures.retryAt : now
 }
 
-export function kidsOf(record: ShopRecord): string[] {
+export function kidsOf(record: ShopRecord): Array<string> {
   const kids = new Set<string>()
-  if (record.token) kids.add(record.token.kid)
-  if (record.refresh) kids.add(record.refresh.kid)
-  for (const alternate of record.alternates ?? []) kids.add(alternate.refresh.kid)
-  if (record.fallback) kids.add(record.fallback.token.kid)
+  if (record.token) {
+    kids.add(record.token.kid)
+  }
+  if (record.refresh) {
+    kids.add(record.refresh.kid)
+  }
+  for (const alternate of record.alternates ?? []) {
+    kids.add(alternate.refresh.kid)
+  }
+  if (record.fallback) {
+    kids.add(record.fallback.token.kid)
+  }
   return [...kids]
 }
 
@@ -213,7 +248,7 @@ export function isAppToken(record: ShopRecord | undefined, fp: string): boolean 
   return record?.appTokenFps?.includes(fp) === true
 }
 
-export function withAppTokenFp(fps: readonly string[] | undefined, fp: string): string[] {
+export function withAppTokenFp(fps: ReadonlyArray<string> | undefined, fp: string): Array<string> {
   return [fp, ...(fps ?? []).filter((known) => known !== fp)].slice(0, MAX_APP_TOKEN_FPS)
 }
 
@@ -244,7 +279,9 @@ export function rejectedMint(
  * heals, and restart the GC episode from `now`.
  */
 export function rejectionAfterExchange(rejected: ShopRecord['mintRejected'], now: number): ShopRecord['mintRejected'] {
-  if (!rejected) return undefined
+  if (!rejected) {
+    return undefined
+  }
   return { ...rejected, first: now, retryAt: Math.min(mintRetryAt(rejected), rejected.since + MINT_REJECTED_HOLD) }
 }
 
@@ -253,9 +290,15 @@ export function rejectionAfterExchange(rejected: ShopRecord['mintRejected'], now
  * quarantine left by chain mode, or a rejected mint. Fallback mode: an app-token cache left by primary mode.
  */
 export function cacheQuarantineSince(record: ShopRecord, primary: boolean): number | undefined {
-  if (record.needsReauth) return record.needsReauth.since
-  if (!primary) return record.source === 'app_token' ? (record.expires ?? record.pairObtainedAt) : undefined
-  if (record.mintRejected) return record.mintRejected.first ?? record.mintRejected.since
+  if (record.needsReauth) {
+    return record.needsReauth.since
+  }
+  if (!primary) {
+    return record.source === 'app_token' ? (record.expires ?? record.pairObtainedAt) : undefined
+  }
+  if (record.mintRejected) {
+    return record.mintRejected.first ?? record.mintRejected.since
+  }
   return undefined
 }
 
@@ -307,9 +350,15 @@ export type AppCacheFreshOptions = {
 
 /** Serve without reminting. Decryptability is the caller's check. */
 export function appCacheFresh(record: ShopRecord, options: AppCacheFreshOptions): boolean {
-  if (!isAppTokenCache(record) || record.tokenInvalid) return false
-  if (options.strictSigningKid && record.signingKid !== options.signingKid) return false
-  if (options.now >= record.renewAfter) return false
+  if (!isAppTokenCache(record) || record.tokenInvalid) {
+    return false
+  }
+  if (options.strictSigningKid && record.signingKid !== options.signingKid) {
+    return false
+  }
+  if (options.now >= record.renewAfter) {
+    return false
+  }
   return options.minValidity === undefined || primaryCovers(record, options.now, options.minValidity)
 }
 
@@ -328,9 +377,10 @@ export function appCacheServable(record: ShopRecord, now: number): boolean {
 type OptionalField = { [K in keyof ShopRecord]-?: undefined extends ShopRecord[K] ? K : never }[keyof ShopRecord]
 
 export function without(record: ShopRecord, field: OptionalField): ShopRecord {
-  const copy: Partial<ShopRecord> = { ...record }
-  delete copy[field]
-  return copy as ShopRecord
+  const copy = { ...record }
+  // Optional by OptionalField's construction, so the copy is still a ShopRecord.
+  Reflect.deleteProperty(copy, field)
+  return copy
 }
 
 // ---------------------------------------------------------------------------
@@ -358,7 +408,9 @@ export type GetContext = {
 }
 
 export function decideGet(record: ShopRecord, c: GetContext): GetDecision {
-  if (c.unreadable) return { kind: 'tokenless', reason: 'unreadable' }
+  if (c.unreadable) {
+    return { kind: 'tokenless', reason: 'unreadable' }
+  }
   const canCall = !c.attempted && (c.inflight || !inCooldown(record, c.now, c.credFp))
 
   // A primary-mode cache left after switching back to fallback mode: not a chain token, so never served.
@@ -369,13 +421,17 @@ export function decideGet(record: ShopRecord, c: GetContext): GetDecision {
   const quarantine = record.needsReauth
   if (quarantine) {
     const intent = tokenIntent(record)
-    if (intent && quarantine.credFp !== c.credFp && canCall) return { kind: 'call', intent, quarantined: true }
+    if (intent && quarantine.credFp !== c.credFp && canCall) {
+      return { kind: 'call', intent, quarantined: true }
+    }
     return { kind: 'needs_reauth', since: quarantine.since, reason: quarantine.reason }
   }
 
   if (isLegacy(record)) {
     // A migration in flight may retire the token at any moment: wait for it rather than serve the token.
-    if (c.inflight && !c.attempted) return { kind: 'call', intent: 'migrate', quarantined: false }
+    if (c.inflight && !c.attempted) {
+      return { kind: 'call', intent: 'migrate', quarantined: false }
+    }
     const usable = c.hasToken && !record.tokenInvalid && !attemptOutstanding(record) && c.now < c.legacyCutoff
     return usable ? { kind: 'serve', background: false } : { kind: 'tokenless', reason: 'legacy_unusable' }
   }
@@ -385,13 +441,19 @@ export function decideGet(record: ShopRecord, c: GetContext): GetDecision {
   const tokenUsable = c.hasToken && !record.tokenInvalid
 
   if (!record.refresh) {
-    if (tokenUsable && remaining > c.minValidity) return { kind: 'serve', background: false }
+    if (tokenUsable && remaining > c.minValidity) {
+      return { kind: 'serve', background: false }
+    }
     return { kind: 'needs_reauth', since: Math.min(c.now, record.expires ?? c.now), reason: 'no_refresh_token' }
   }
 
   if (!tokenUsable || remaining < c.minValidity) {
-    if (canCall) return { kind: 'call', intent: 'refresh', quarantined: false }
-    if (tokenUsable && c.now < expires - SERVE_GRACE) return { kind: 'serve', background: false }
+    if (canCall) {
+      return { kind: 'call', intent: 'refresh', quarantined: false }
+    }
+    if (tokenUsable && c.now < expires - SERVE_GRACE) {
+      return { kind: 'serve', background: false }
+    }
     const retryAfterMs = inCooldown(record, c.now, c.credFp)
       ? (record.failures?.retryAt ?? c.now) - c.now
       : c.inflight
@@ -411,14 +473,22 @@ export type ScheduleOptions = { now: number; credFp: string; migrateLegacy: bool
 
 /** When the record next wants attention, before the one-minute floor; `null` for never. */
 export function dueAt(record: ShopRecord, o: ScheduleOptions): number | null {
-  if (record.needsReauth) return record.needsReauth.since + QUARANTINE_GC
+  if (record.needsReauth) {
+    return record.needsReauth.since + QUARANTINE_GC
+  }
   // Left by primary mode: the alarm's cache branch wipes it (see cacheQuarantineSince).
-  if (record.source === 'app_token') return (record.expires ?? record.pairObtainedAt) + QUARANTINE_GC
-  if (o.unreadable) return o.now + UNREADABLE_RECHECK
+  if (record.source === 'app_token') {
+    return (record.expires ?? record.pairObtainedAt) + QUARANTINE_GC
+  }
+  if (o.unreadable) {
+    return o.now + UNREADABLE_RECHECK
+  }
   const intent = tokenIntent(record)
   if (intent === 'migrate') {
     // Finishing a migration Shopify may have processed is recovery, so it ignores the switch.
-    if (!o.migrateLegacy && !attemptOutstanding(record)) return o.now + LEGACY_SWITCH_RECHECK
+    if (!o.migrateLegacy && !attemptOutstanding(record)) {
+      return o.now + LEGACY_SWITCH_RECHECK
+    }
     return Math.max(
       effectiveRetryAt(record, o.now, o.credFp) ?? -Infinity,
       record.pairObtainedAt + LEGACY_MIGRATION_DELAY,
@@ -427,9 +497,13 @@ export function dueAt(record: ShopRecord, o: ScheduleOptions): number | null {
   if (intent === 'refresh') {
     // A failure means an attempt was already due; its backoff decides the retry.
     const retryAt = effectiveRetryAt(record, o.now, o.credFp)
-    if (retryAt !== undefined) return retryAt
+    if (retryAt !== undefined) {
+      return retryAt
+    }
     // A call whose outcome was never stored: replay it now (an alarm joins it if it is still in flight).
-    if (record.attemptSince !== undefined) return record.attemptSince
+    if (record.attemptSince !== undefined) {
+      return record.attemptSince
+    }
     const keepalive = record.pairObtainedAt + KEEPALIVE_AGE
     return record.refreshExpires === undefined
       ? keepalive
@@ -446,11 +520,19 @@ export function nextAlarmAt(record: ShopRecord, o: ScheduleOptions): number | nu
 export type AlarmAction = 'wipe' | 'migrate' | 'refresh' | 'none'
 
 export function alarmAction(record: ShopRecord, o: ScheduleOptions): AlarmAction {
-  if (record.needsReauth) return o.now >= record.needsReauth.since + QUARANTINE_GC ? 'wipe' : 'none'
-  if (o.unreadable) return 'none'
+  if (record.needsReauth) {
+    return o.now >= record.needsReauth.since + QUARANTINE_GC ? 'wipe' : 'none'
+  }
+  if (o.unreadable) {
+    return 'none'
+  }
   const intent = tokenIntent(record)
-  if (!intent) return 'none'
-  if (intent === 'migrate' && !o.migrateLegacy && !attemptOutstanding(record)) return 'none'
+  if (!intent) {
+    return 'none'
+  }
+  if (intent === 'migrate' && !o.migrateLegacy && !attemptOutstanding(record)) {
+    return 'none'
+  }
   const due = dueAt(record, o)
   return due !== null && due <= o.now ? intent : 'none'
 }
@@ -467,7 +549,9 @@ export function describeRecord(
   nextAlarm: number | null,
   unreadable: boolean,
 ): RecordStatus {
-  if (!record) return { shop, exists: false, state: 'none', nextAlarmAt: nextAlarm }
+  if (!record) {
+    return { shop, exists: false, state: 'none', nextAlarmAt: nextAlarm }
+  }
   const state: ShopSessionStatus['state'] = unreadable
     ? 'unreadable'
     : record.needsReauth
@@ -526,7 +610,7 @@ export type IncomingPair = {
   refreshExpires?: number
 }
 
-export type MergedAlternates = { alternates: Alternate[] | undefined; dropped: number }
+export type MergedAlternates = { alternates: Array<Alternate> | undefined; dropped: number }
 
 /**
  * Newest first, deduplicated by fingerprint, never the current refresh token, at most MAX_ALTERNATES. Over the cap
@@ -534,18 +618,22 @@ export type MergedAlternates = { alternates: Alternate[] | undefined; dropped: n
  * counts as oldest, and later position breaks ties.
  */
 export function mergeAlternates(
-  head: readonly Alternate[],
-  tail: readonly Alternate[] | undefined,
+  head: ReadonlyArray<Alternate>,
+  tail: ReadonlyArray<Alternate> | undefined,
   currentFp: string | undefined,
 ): MergedAlternates {
   const seen = new Set<string>(currentFp === undefined ? [] : [currentFp])
-  const all: Alternate[] = []
+  const all: Array<Alternate> = []
   for (const alternate of [...head, ...(tail ?? [])]) {
-    if (seen.has(alternate.fp)) continue
+    if (seen.has(alternate.fp)) {
+      continue
+    }
     seen.add(alternate.fp)
     all.push(alternate)
   }
-  if (all.length <= MAX_ALTERNATES) return { alternates: all.length > 0 ? all : undefined, dropped: 0 }
+  if (all.length <= MAX_ALTERNATES) {
+    return { alternates: all.length > 0 ? all : undefined, dropped: 0 }
+  }
   const kept = new Set(
     all
       .map((alternate, index) => ({ expires: alternate.expires ?? -Infinity, index }))
@@ -568,12 +656,22 @@ export function decideExchange(
   incoming: { refreshFp: string; expires: number },
   unreadable: boolean,
 ): ExchangeDecision {
-  if (!record) return 'accept'
-  if (record.refreshFp === incoming.refreshFp) return 'duplicate'
-  if (record.alternates?.some((alternate) => alternate.fp === incoming.refreshFp)) return 'duplicate_alternate'
-  if (isLegacy(record) || record.needsReauth || unreadable) return 'accept'
+  if (!record) {
+    return 'accept'
+  }
+  if (record.refreshFp === incoming.refreshFp) {
+    return 'duplicate'
+  }
+  if (record.alternates?.some((alternate) => alternate.fp === incoming.refreshFp)) {
+    return 'duplicate_alternate'
+  }
+  if (isLegacy(record) || record.needsReauth || unreadable) {
+    return 'accept'
+  }
   // No refresh token means no chain to protect; an exchange record's alternates are kept by displacing it.
-  if (!record.refresh) return record.source === 'exchange' ? 'displace' : 'accept'
+  if (!record.refresh) {
+    return record.source === 'exchange' ? 'displace' : 'accept'
+  }
   switch (record.source) {
     case 'exchange':
       return incoming.expires > (record.expires ?? -Infinity) ? 'displace' : 'file'
@@ -607,7 +705,7 @@ export function exchangeRecord(
   prev: ShopRecord | undefined,
   pair: IncomingPair,
   now: number,
-  alternates?: Alternate[],
+  alternates?: Array<Alternate>,
 ): ShopRecord {
   return strip({
     v: 1,
@@ -627,7 +725,9 @@ export function exchangeRecord(
   })
 }
 
-export function withAlternate(record: ShopRecord, alternate: Alternate): { record: ShopRecord; dropped: number } {
+export type FiledAlternate = { record: ShopRecord; dropped: number }
+
+export function withAlternate(record: ShopRecord, alternate: Alternate): FiledAlternate {
   const { alternates, dropped } = mergeAlternates([alternate], record.alternates, record.refreshFp)
   return { record: strip({ ...record, alternates }), dropped }
 }
@@ -684,6 +784,9 @@ export type FailureInput = {
   retryAfterMs?: number
 }
 
+/** The record with the failure filed, and whether it starts a new episode (to report). */
+export type FailureOutcome = { record: ShopRecord; report: boolean }
+
 /** Records a failed attempt. `report` is true when `kind:code` changed since the last report. */
 export function failureRecord(
   prev: ShopRecord,
@@ -691,7 +794,7 @@ export function failureRecord(
   now: number,
   mode: DelayMode,
   credFp: string,
-): { record: ShopRecord; report: boolean } {
+): FailureOutcome {
   const previous = prev.failures
   // Fixed credentials start a new episode, but what Shopify may have processed stays known.
   const sameEpisode = previous !== undefined && previous.credFp === credFp
@@ -769,17 +872,26 @@ export type LegacySession = {
 }
 
 export type LegacyParse =
-  { kind: 'absent' } | { kind: 'invalid'; code: string } | { kind: 'session'; session: LegacySession }
+  | { kind: 'absent' }
+  | { kind: 'invalid'; code: string }
+  | { kind: 'session'; session: LegacySession }
 
 function legacyEpoch(value: unknown): number | undefined | null {
   // As Session.fromPropertyArray: falsy means absent, anything else must be a number of ms.
-  if (value === undefined || value === 0 || value === '' || value === false) return undefined
-  const ms = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : NaN
+  if (value === undefined || value === 0 || value === '' || value === false) {
+    return undefined
+  }
+  if (typeof value !== 'number' && typeof value !== 'string') {
+    return null
+  }
+  const ms = Number(value)
   return Number.isFinite(ms) ? ms : null
 }
 
 function legacyToken(value: unknown): string | undefined | null {
-  if (value === undefined || value === '') return undefined
+  if (value === undefined || value === '') {
+    return undefined
+  }
   return typeof value === 'string' ? value : null
 }
 
@@ -789,15 +901,21 @@ function legacyToken(value: unknown): string | undefined | null {
  * inside only has to agree with the key's.
  */
 export function parseLegacySession(raw: unknown, shop: string): LegacyParse {
-  if (raw === null || raw === undefined) return { kind: 'absent' }
-  if (!Array.isArray(raw)) return { kind: 'invalid', code: 'not_array' }
+  if (raw === null || raw === undefined) {
+    return { kind: 'absent' }
+  }
+  if (!Array.isArray(raw)) {
+    return { kind: 'invalid', code: 'not_array' }
+  }
   const fields = new Map<string, unknown>()
-  for (const entry of raw as unknown[]) {
+  for (const entry of raw as Array<unknown>) {
     if (!Array.isArray(entry) || entry.length < 2 || typeof entry[0] !== 'string') {
       return { kind: 'invalid', code: 'bad_entry' }
     }
     const value: unknown = entry[1]
-    if (value !== null && value !== undefined) fields.set(entry[0].toLowerCase(), value)
+    if (value !== null && value !== undefined) {
+      fields.set(entry[0].toLowerCase(), value)
+    }
   }
 
   const innerShop = fields.get('shop')
@@ -818,10 +936,14 @@ export function parseLegacySession(raw: unknown, shop: string): LegacyParse {
 
   const accessToken = legacyToken(fields.get('accesstoken'))
   const refreshToken = legacyToken(fields.get('refreshtoken'))
-  if (accessToken === null || refreshToken === null) return { kind: 'invalid', code: 'bad_token' }
+  if (accessToken === null || refreshToken === null) {
+    return { kind: 'invalid', code: 'bad_token' }
+  }
   const expires = legacyEpoch(fields.get('expires'))
   const refreshTokenExpires = legacyEpoch(fields.get('refreshtokenexpires'))
-  if (expires === null || refreshTokenExpires === null) return { kind: 'invalid', code: 'bad_expires' }
+  if (expires === null || refreshTokenExpires === null) {
+    return { kind: 'invalid', code: 'bad_expires' }
+  }
   const scopeValue = fields.get('scope')
   const scope = scopeValue === undefined ? undefined : String(scopeValue)
 
@@ -829,14 +951,20 @@ export function parseLegacySession(raw: unknown, shop: string): LegacyParse {
 }
 
 export type ImportPlan =
-  { kind: 'legacy' } | { kind: 'expiring'; token: boolean; refresh: boolean; expires: number } | { kind: 'unusable' }
+  | { kind: 'legacy' }
+  | { kind: 'expiring'; token: boolean; refresh: boolean; expires: number }
+  | { kind: 'unusable' }
 
 export function planImport(s: LegacySession, now: number): ImportPlan {
-  if (s.accessToken && s.expires === undefined && !s.refreshToken) return { kind: 'legacy' }
+  if (s.accessToken && s.expires === undefined && !s.refreshToken) {
+    return { kind: 'legacy' }
+  }
   const accessLive = s.accessToken !== undefined && s.expires !== undefined && s.expires > now
   const refreshLive =
     s.refreshToken !== undefined && (s.refreshTokenExpires === undefined || s.refreshTokenExpires > now)
-  if (!accessLive && !refreshLive) return { kind: 'unusable' }
+  if (!accessLive && !refreshLive) {
+    return { kind: 'unusable' }
+  }
   return { kind: 'expiring', token: s.accessToken !== undefined, refresh: refreshLive, expires: s.expires ?? now }
 }
 
